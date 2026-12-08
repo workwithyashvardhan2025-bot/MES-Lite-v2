@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: mes-lite-v2-demo
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ALLOW_PUBLIC_SIGNUP
+        value: "true"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BACKUP_INTERVAL_MIN
+        value: "60"
+# Note: Render Free tier has an ephemeral filesystem (data.db resets on restart/sleep;
+# use the 1-click "Load Sample Factory" button during client demos).
+# For persistent paid client deployments, upgrade to Starter + attach a Persistent Disk at /var/data
+# and set DB_PATH=/var/data/data.db and BACKUP_DIR=/var/data/backups.

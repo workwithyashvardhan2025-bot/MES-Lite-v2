@@ -1,0 +1,21 @@
+{
+  "name": "mes-lite",
+  "version": "0.1.0",
+  "description": "Simple multi-tenant MES / ERP-lite: work orders, inventory, quality records",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "backup": "node server.js --backup",
+    "test": "node test.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.23.1"
+  }
+}
