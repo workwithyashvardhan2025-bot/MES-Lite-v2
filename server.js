@@ -1836,27 +1836,41 @@ function deterministicAnalyst(a, question) {
 
 let cachedGeminiModel = null;
 
-function pickBestGeminiModel(models, excludeModel) {
+function rankGeminiModels(models) {
   const candidates = (models || [])
     .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
     .map((m) => String(m.name || '').replace(/^models\//, ''))
-    .filter((name) => name && name !== excludeModel && !/embedding|imagen|veo|tts|audio|robotics|aqa|bisect/i.test(name));
-  const preferred = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-2.5-pro'];
-  for (const p of preferred) {
-    if (candidates.includes(p)) return p;
+    .filter((name) => name && !/embedding|imagen|veo|tts|audio|robotics|aqa|bisect|computer-use|-image\b/i.test(name));
+  const priority = [
+    'gemini-flash-latest',
+    'gemini-3-flash-preview',
+    'gemini-3-flash',
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-pro-latest',
+    'gemini-3-pro-preview',
+    'gemini-2.5-pro',
+  ];
+  const ordered = [];
+  for (const p of priority) {
+    if (candidates.includes(p) && !ordered.includes(p)) ordered.push(p);
   }
-  return candidates.find((n) => /flash/i.test(n) && !/image|preview-tts/i.test(n))
-    || candidates.find((n) => /gemini/i.test(n))
-    || candidates[0]
-    || null;
+  const rest = candidates.filter((n) => !ordered.includes(n)).sort((a, b) => {
+    const aFlash = /flash/i.test(a) ? 0 : 1;
+    const bFlash = /flash/i.test(b) ? 0 : 1;
+    if (aFlash !== bFlash) return aFlash - bFlash;
+    return b.localeCompare(a);
+  });
+  return [...ordered, ...rest];
 }
 
-async function resolveFallbackGeminiModel(apiKey, failedModel) {
+async function listGeminiCandidateModels(apiKey) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
   const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
-  if (!r.ok) return null;
+  if (!r.ok) return [];
   const data = await r.json().catch(() => ({}));
-  return pickBestGeminiModel(data.models, failedModel);
+  return rankGeminiModels(data.models);
 }
 
 async function callGeminiWithModel(apiKey, model, sys, contents) {
@@ -1883,31 +1897,55 @@ async function callLlm(analytics, question, history, lang = 'en') {
     try {
       const apiKey = String(process.env.GEMINI_API_KEY).trim();
       const envModel = String(process.env.GEMINI_MODEL || '').replace(/^models\//, '').trim();
-      let model = cachedGeminiModel || envModel || 'gemini-2.5-flash';
       const contents = [
         ...history.slice(-6).map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: String(m.text || '') }] })),
         { role: 'user', parts: [{ text: question }] },
       ];
-      let r = await callGeminiWithModel(apiKey, model, sys, contents);
-      if (r.status === 404) {
-        const discovered = await resolveFallbackGeminiModel(apiKey, model);
-        if (discovered) {
-          model = discovered;
-          cachedGeminiModel = discovered;
-          r = await callGeminiWithModel(apiKey, model, sys, contents);
+      const tried = new Set();
+      const queue = [cachedGeminiModel || envModel || 'gemini-flash-latest'];
+      let listedModels = false;
+      let lastError = null;
+
+      while (queue.length && tried.size < 6) {
+        const model = queue.shift();
+        if (!model || tried.has(model)) continue;
+        tried.add(model);
+
+        const r = await callGeminiWithModel(apiKey, model, sys, contents);
+        if (r.ok) {
+          const data = await r.json();
+          const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') || '';
+          if (text) {
+            cachedGeminiModel = model;
+            return { answer: text, mode: 'gemini', model };
+          }
+          lastError = new Error(`Gemini API empty response (${model})`);
+          break;
         }
-      }
-      if (!r.ok) {
-        if (r.status === 404) cachedGeminiModel = null;
+
         const errBody = await r.json().catch(() => ({}));
-        const detail = errBody?.error?.message ? `: ${String(errBody.error.message).slice(0, 120)}` : '';
-        throw new Error(`Gemini API ${r.status} (${model})${detail}`);
+        const msg = errBody?.error?.message ? String(errBody.error.message) : '';
+        lastError = new Error(`Gemini API ${r.status} (${model})${msg ? `: ${msg.slice(0, 240)}` : ''}`);
+
+        if (r.status === 404) {
+          if (cachedGeminiModel === model) cachedGeminiModel = null;
+          const hintMatch = msg.match(/use models\/([a-z0-9._-]+)/i);
+          const hintedModel = hintMatch ? hintMatch[1].replace(/[.,;:!?]+$/, '') : '';
+          if (hintedModel && !tried.has(hintedModel)) {
+            queue.unshift(hintedModel);
+          }
+          if (!listedModels) {
+            listedModels = true;
+            const candidates = await listGeminiCandidateModels(apiKey);
+            for (const c of candidates) {
+              if (!tried.has(c) && !queue.includes(c)) queue.push(c);
+            }
+          }
+          continue;
+        }
+        break;
       }
-      cachedGeminiModel = model;
-      const data = await r.json();
-      const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') || '';
-      if (text) return { answer: text, mode: 'gemini', model };
-      throw new Error(`Gemini API empty response (${model})`);
+      throw lastError || new Error('Gemini API call failed');
     } catch (err) {
       providerErrors.push(err.message);
     }

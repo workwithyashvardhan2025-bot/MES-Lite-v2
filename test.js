@@ -515,22 +515,30 @@ const app = require('./server');
   assert.ok(multiTopicChat.answer.includes('Purchasing & Supplier Spend'), multiTopicChat.answer);
   assert.ok(multiTopicChat.answer.includes('Customer Fulfillment & Shipments'), multiTopicChat.answer);
 
-  // Gemini 404 auto-discovery via ListModels
+  // Gemini 404 auto-discovery across multiple retired models via error hint + ListModels
   const realFetch = global.fetch;
   process.env.GEMINI_API_KEY = 'test-gemini-key';
-  process.env.GEMINI_MODEL = 'models/retired-gemini-model';
+  process.env.GEMINI_MODEL = 'models/gemini-2.5-flash-lite';
   const geminiCalls = [];
   global.fetch = async (url, opts) => {
     const u = String(url);
     if (u.startsWith('https://generativelanguage.googleapis.com/')) {
       geminiCalls.push(u);
-      if (u.includes('/models/retired-gemini-model:generateContent')) {
-        return new Response(JSON.stringify({ error: { message: 'Model not found' } }), { status: 404, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (u.includes('/v1beta/models?key=')) {
-        return new Response(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (u.includes('/models/gemini-2.5-flash-lite:generateContent')) {
+        return new Response(JSON.stringify({ error: { message: 'This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-2.5-flash.' } }), { status: 404, headers: { 'Content-Type': 'application/json' } });
       }
       if (u.includes('/models/gemini-2.5-flash:generateContent')) {
+        return new Response(JSON.stringify({ error: { message: 'This model models/gemini-2.5-flash is also unavailable' } }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('/v1beta/models?key=')) {
+        return new Response(JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-3-flash-preview', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('/models/gemini-3-flash-preview:generateContent')) {
         return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Live Gemini verified answer' }] } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
     }
@@ -539,9 +547,9 @@ const app = require('./server');
   try {
     const geminiRes = await ok('POST', '/insights/chat', A, { question: 'what potential business goals can I set?' });
     assert.strictEqual(geminiRes.mode, 'gemini');
-    assert.strictEqual(geminiRes.model, 'gemini-2.5-flash');
+    assert.strictEqual(geminiRes.model, 'gemini-3-flash-preview');
     assert.strictEqual(geminiRes.answer, 'Live Gemini verified answer');
-    assert.strictEqual(geminiCalls.length, 3);
+    assert.strictEqual(geminiCalls.length, 4);
   } finally {
     global.fetch = realFetch;
     delete process.env.GEMINI_API_KEY;
