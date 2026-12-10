@@ -1736,77 +1736,137 @@ function deterministicAnalyst(a, question) {
   const k = a.kpis;
   const fmt = (n) => Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
   const lines = [];
+  const addSection = (title, items) => {
+    if (lines.length) lines.push('');
+    lines.push(title, ...items);
+  };
 
-  if (/bottleneck|block|short|overdue|delay|buy|order|restock|need/.test(q)) {
-    lines.push('**Bottlenecks & Material Needs**');
-    lines.push(`- **Blocked Work Orders**: ${k.blocked_wos} open WO(s) have material shortages; **${k.overdue_wos}** WO(s) are overdue.`);
+  if (/bottleneck|block|shortage|\bshort\b|overdue|delay|\bbuy\b|restock|low stock|material need/.test(q)) {
+    const sec = [`- **Blocked Work Orders**: ${k.blocked_wos} open WO(s) have material shortages; **${k.overdue_wos}** WO(s) are overdue.`];
     if (a.shortage_totals.length) {
-      lines.push(`- **Top Shortages**: ${a.shortage_totals.slice(0, 5).map((s) => `${s.sku} (short ${fmt(s.total_short)} ${s.uom}, ${fmt(s.available)} avail${s.held > 0 ? `, ${fmt(s.held)} on hold` : ''})`).join('; ')}.`);
+      sec.push(`- **Top Shortages**: ${a.shortage_totals.slice(0, 5).map((s) => `${s.sku} (short ${fmt(s.total_short)} ${s.uom}, ${fmt(s.available)} avail${s.held > 0 ? `, ${fmt(s.held)} on hold` : ''})`).join('; ')}.`);
     }
     if (a.low_stock.length) {
-      lines.push(`- **Low Stock Alerts**: ${a.low_stock.slice(0, 5).map((i) => `${i.sku} (${fmt(i.on_hand)}/${fmt(i.reorder_point)} ${i.uom})`).join(', ')}.`);
+      sec.push(`- **Low Stock Alerts**: ${a.low_stock.slice(0, 5).map((i) => `${i.sku} (${fmt(i.on_hand)}/${fmt(i.reorder_point)} ${i.uom})`).join(', ')}.`);
     }
     if (!a.shortage_totals.length && !a.overdue_wos.length && !a.low_stock.length) {
-      lines.push('- No material shortages, overdue WOs, or low-stock alerts right now.');
+      sec.push('- No material shortages, overdue WOs, or low-stock alerts right now.');
     }
-  } else if (/qualit|scrap|ncr|hold|fail|defect|reject|yield/.test(q)) {
-    lines.push('**Quality & Scrap Analysis (30 days)**');
-    lines.push(`- **Output & Scrap**: ${fmt(k.produced_30d)} produced, ${fmt(k.scrap_30d)} scrapped (${k.scrap_rate_30d ?? 0}% scrap rate).`);
-    lines.push(`- **Inspection Pass Rate**: ${k.inspection_pass_rate_30d == null ? 'No inspections recorded in 30d' : `${k.inspection_pass_rate_30d}%`}.`);
+    addSection('**Bottlenecks & Material Needs**', sec);
+  }
+  if (/produc|output|manufactur|\bwo\b|\bwos\b|work order/.test(q)) {
+    const sec = [
+      `- **Work Orders**: ${k.work_orders.in_progress} running, ${k.work_orders.released} released, ${k.work_orders.planned} planned (${k.overdue_wos} overdue, ${k.blocked_wos} material-blocked).`,
+      `- **30-Day Output**: ${fmt(k.produced_30d)} good unit(s) produced, ${fmt(k.scrap_30d)} scrapped (${k.scrap_rate_30d ?? 0}% scrap rate).`,
+    ];
+    if (a.production_30d.length) {
+      sec.push(`- **Top Output SKUs**: ${a.production_30d.slice(0, 5).map((p) => `${p.sku} (${fmt(p.produced)} ${p.uom}${p.scrap > 0 ? `, ${p.scrap_rate}% scrap` : ''})`).join('; ')}.`);
+    }
+    addSection('**Production & Work Orders (30 days)**', sec);
+  }
+  if (/qualit|scrap|\bncr\b|\bncrs\b|\bhold\b|held|fail|defect|reject|yield/.test(q)) {
+    const sec = [
+      `- **Output & Scrap**: ${fmt(k.produced_30d)} produced, ${fmt(k.scrap_30d)} scrapped (${k.scrap_rate_30d ?? 0}% scrap rate).`,
+      `- **Inspection Pass Rate**: ${k.inspection_pass_rate_30d == null ? 'No inspections recorded in 30d' : `${k.inspection_pass_rate_30d}%`}.`,
+    ];
     if (a.held_lots.length) {
-      lines.push(`- **Lots on Hold (${a.held_lots.length})**: ${a.held_lots.slice(0, 5).map((l) => `${l.sku} lot ${l.lot} (${fmt(l.balance)} ${l.uom} — ${l.hold_reason})`).join('; ')}.`);
+      sec.push(`- **Lots on Hold (${a.held_lots.length})**: ${a.held_lots.slice(0, 5).map((l) => `${l.sku} lot ${l.lot} (${fmt(l.balance)} ${l.uom} — ${l.hold_reason})`).join('; ')}.`);
     }
     if (a.open_ncrs.length) {
-      lines.push(`- **Open NCRs (${a.open_ncrs.length})**: ${a.open_ncrs.slice(0, 5).map((n) => `${n.number} [${n.severity}] ${n.title}`).join('; ')}.`);
+      sec.push(`- **Open NCRs (${a.open_ncrs.length})**: ${a.open_ncrs.slice(0, 5).map((n) => `${n.number} [${n.severity}] ${n.title}`).join('; ')}.`);
     }
     if (a.production_30d.some((p) => p.scrap > 0)) {
       const top = [...a.production_30d].sort((x, y) => y.scrap_rate - x.scrap_rate)[0];
-      lines.push(`- **Highest Scrap SKU**: ${top.sku} at ${top.scrap_rate}% (${fmt(top.scrap)} ${top.uom} scrapped).`);
+      sec.push(`- **Highest Scrap SKU**: ${top.sku} at ${top.scrap_rate}% (${fmt(top.scrap)} ${top.uom} scrapped).`);
     }
-  } else if (/spend|cost|money|purchas|supplier|po|vendor|cash/.test(q)) {
-    lines.push('**Purchasing & Supplier Spend**');
-    lines.push(`- **30-Day PO Spend**: ₹${fmt(k.po_spend_30d)} across active/completed POs.`);
-    lines.push(`- **Open PO Value Awaiting Receipt**: ₹${fmt(k.open_po_value)} across ${k.open_pos} open PO(s).`);
+    addSection('**Quality & Scrap Analysis (30 days)**', sec);
+  }
+  if (/spend|\bcost\b|\bcosts\b|money|purchas|supplier|\bpo\b|\bpos\b|vendor|cash/.test(q)) {
+    const sec = [
+      `- **30-Day PO Spend**: ₹${fmt(k.po_spend_30d)} across active/completed POs.`,
+      `- **Open PO Value Awaiting Receipt**: ₹${fmt(k.open_po_value)} across ${k.open_pos} open PO(s).`,
+    ];
     if (a.suppliers.length) {
-      lines.push(`- **Top Suppliers**: ${a.suppliers.slice(0, 5).map((s) => `${s.name} (₹${fmt(s.total_spend)}, ${s.po_count} POs)`).join('; ')}.`);
+      sec.push(`- **Top Suppliers**: ${a.suppliers.slice(0, 5).map((s) => `${s.name} (₹${fmt(s.total_spend)}, ${s.po_count} POs)`).join('; ')}.`);
     }
-  } else if (/ship|customer|deliver|fulfill|dispatch|sales/.test(q)) {
-    lines.push('**Customer Fulfillment & Shipments**');
-    lines.push(`- **Pending Draft Shipments**: ${k.draft_shipments} awaiting dispatch.`);
+    addSection('**Purchasing & Supplier Spend**', sec);
+  }
+  if (/ship|customer|deliver|fulfill|dispatch|sales/.test(q)) {
+    const sec = [`- **Pending Draft Shipments**: ${k.draft_shipments} awaiting dispatch.`];
     if (a.customers.length) {
-      lines.push(`- **Top Customers**: ${a.customers.slice(0, 5).map((c) => `${c.name} (${fmt(c.shipped_units)} units shipped, ${c.draft_shipments} draft)`).join('; ')}.`);
+      sec.push(`- **Top Customers**: ${a.customers.slice(0, 5).map((c) => `${c.name} (${fmt(c.shipped_units)} units shipped, ${c.draft_shipments} draft)`).join('; ')}.`);
     }
     if (a.draft_shipments.length) {
-      lines.push(`- **Next to Ship**: ${a.draft_shipments.slice(0, 5).map((s) => `${s.number} → ${s.customer_name}`).join(', ')}.`);
+      sec.push(`- **Next to Ship**: ${a.draft_shipments.slice(0, 5).map((s) => `${s.number} → ${s.customer_name}`).join(', ')}.`);
     }
-  } else if (/goal|target|kpi|benchmark|aim/.test(q)) {
-    lines.push('**Company Goals & AI Target Suggestions**');
+    addSection('**Customer Fulfillment & Shipments**', sec);
+  }
+  if (/goal|target|\bkpi\b|\bkpis\b|benchmark|\baim\b/.test(q)) {
+    const sec = [];
     if (a.goals.length) {
-      lines.push(`- **Active Targets**: ${a.goals.map((g) => `${g.title} (${g.actual_value}/${g.target_value} ${g.unit} · ${g.status.replace('_', ' ')})`).join('; ')}.`);
+      sec.push(`- **Active Targets**: ${a.goals.map((g) => `${g.title} (${g.actual_value}/${g.target_value} ${g.unit} · ${g.status.replace('_', ' ')})`).join('; ')}.`);
     } else {
-      lines.push('- **Active Targets**: None set yet.');
+      sec.push('- **Active Targets**: None set yet.');
     }
     if (a.suggested_goals.length) {
-      lines.push(`- **Recommended Targets**: ${a.suggested_goals.slice(0, 4).map((g) => `${g.title} (${g.rationale})`).join('; ')}.`);
+      sec.push(`- **Recommended Targets**: ${a.suggested_goals.slice(0, 4).map((g) => `${g.title} (${g.rationale})`).join('; ')}.`);
     }
-  } else if (/action|fix|recommend|do |improve|influence/.test(q)) {
-    lines.push('**Recommended Business Actions**');
-    if (a.suggested_actions.length) {
-      for (const actItem of a.suggested_actions) lines.push(`- **${actItem.title}**: ${actItem.detail}`);
-    } else {
-      lines.push('- Operations are running smoothly; no automated actions queued right now.');
-    }
-  } else {
-    lines.push('**Owner Executive Summary**');
-    lines.push(`- **Work Orders**: ${k.work_orders.in_progress} running, ${k.work_orders.released} released, ${k.work_orders.planned} planned (${k.overdue_wos} overdue, ${k.blocked_wos} material-blocked).`);
-    lines.push(`- **Production & Quality (30d)**: ${fmt(k.produced_30d)} good units, ${fmt(k.scrap_30d)} scrap (${k.scrap_rate_30d ?? 0}%), inspection pass rate ${k.inspection_pass_rate_30d == null ? 'N/A' : k.inspection_pass_rate_30d + '%'}.`);
-    lines.push(`- **Purchasing & Fulfillment**: ₹${fmt(k.po_spend_30d)} PO spend (30d), ₹${fmt(k.open_po_value)} open PO value, ${k.draft_shipments} draft shipment(s).`);
-    lines.push(`- **Risks**: ${k.open_ncrs} open NCR(s), ${k.held_lots_count} lot(s) on quality hold, ${a.low_stock.length} low-stock SKU(s).`);
+    addSection('**Company Goals & AI Target Suggestions**', sec);
+  }
+  if (/action|\bfix\b|recommend|\bdo\b|improve|influence/.test(q)) {
+    const sec = a.suggested_actions.length
+      ? a.suggested_actions.map((actItem) => `- **${actItem.title}**: ${actItem.detail}`)
+      : ['- Operations are running smoothly; no automated actions queued right now.'];
+    addSection('**Recommended Business Actions**', sec);
+  }
+  if (!lines.length || /summary|overview|executive/.test(q)) {
+    const sec = [
+      `- **Work Orders**: ${k.work_orders.in_progress} running, ${k.work_orders.released} released, ${k.work_orders.planned} planned (${k.overdue_wos} overdue, ${k.blocked_wos} material-blocked).`,
+      `- **Production & Quality (30d)**: ${fmt(k.produced_30d)} good units, ${fmt(k.scrap_30d)} scrap (${k.scrap_rate_30d ?? 0}%), inspection pass rate ${k.inspection_pass_rate_30d == null ? 'N/A' : k.inspection_pass_rate_30d + '%'}.`,
+      `- **Purchasing & Fulfillment**: ₹${fmt(k.po_spend_30d)} PO spend (30d), ₹${fmt(k.open_po_value)} open PO value, ${k.draft_shipments} draft shipment(s).`,
+      `- **Risks**: ${k.open_ncrs} open NCR(s), ${k.held_lots_count} lot(s) on quality hold, ${a.low_stock.length} low-stock SKU(s).`,
+    ];
     if (a.recommendations.length) {
-      lines.push(`- **Top Priority**: ${a.recommendations[0].text}`);
+      sec.push(`- **Top Priority**: ${a.recommendations[0].text}`);
     }
+    addSection('**Owner Executive Summary**', sec);
   }
   return lines.join('\n');
+}
+
+let cachedGeminiModel = null;
+
+function pickBestGeminiModel(models, excludeModel) {
+  const candidates = (models || [])
+    .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+    .map((m) => String(m.name || '').replace(/^models\//, ''))
+    .filter((name) => name && name !== excludeModel && !/embedding|imagen|veo|tts|audio|robotics|aqa|bisect/i.test(name));
+  const preferred = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-2.5-pro'];
+  for (const p of preferred) {
+    if (candidates.includes(p)) return p;
+  }
+  return candidates.find((n) => /flash/i.test(n) && !/image|preview-tts/i.test(n))
+    || candidates.find((n) => /gemini/i.test(n))
+    || candidates[0]
+    || null;
+}
+
+async function resolveFallbackGeminiModel(apiKey, failedModel) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) return null;
+  const data = await r.json().catch(() => ({}));
+  return pickBestGeminiModel(data.models, failedModel);
+}
+
+async function callGeminiWithModel(apiKey, model, sys, contents) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { temperature: 0.2 } }),
+    signal: AbortSignal.timeout(15000),
+  });
 }
 
 async function callLlm(analytics, question, history, lang = 'en') {
@@ -1817,45 +1877,67 @@ async function callLlm(analytics, question, history, lang = 'en') {
     `Respond in ${langName}. Currency is Indian Rupees (₹). Be concise, quantitative, and highlight risks, bottlenecks, targets, and recommended actions.`,
     `LIVE_FACTORY_ANALYTICS:\n${JSON.stringify(analytics)}`,
   ].join('\n\n');
+  const providerErrors = [];
 
   if (process.env.GEMINI_API_KEY) {
-    const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-    const contents = [
-      ...history.slice(-6).map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: String(m.text || '') }] })),
-      { role: 'user', parts: [{ text: question }] },
-    ];
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { temperature: 0.2 } }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!r.ok) throw new Error(`Gemini API ${r.status}`);
-    const data = await r.json();
-    const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') || '';
-    if (text) return { answer: text, mode: 'gemini' };
+    try {
+      const apiKey = String(process.env.GEMINI_API_KEY).trim();
+      const envModel = String(process.env.GEMINI_MODEL || '').replace(/^models\//, '').trim();
+      let model = cachedGeminiModel || envModel || 'gemini-2.5-flash';
+      const contents = [
+        ...history.slice(-6).map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: String(m.text || '') }] })),
+        { role: 'user', parts: [{ text: question }] },
+      ];
+      let r = await callGeminiWithModel(apiKey, model, sys, contents);
+      if (r.status === 404) {
+        const discovered = await resolveFallbackGeminiModel(apiKey, model);
+        if (discovered) {
+          model = discovered;
+          cachedGeminiModel = discovered;
+          r = await callGeminiWithModel(apiKey, model, sys, contents);
+        }
+      }
+      if (!r.ok) {
+        if (r.status === 404) cachedGeminiModel = null;
+        const errBody = await r.json().catch(() => ({}));
+        const detail = errBody?.error?.message ? `: ${String(errBody.error.message).slice(0, 120)}` : '';
+        throw new Error(`Gemini API ${r.status} (${model})${detail}`);
+      }
+      cachedGeminiModel = model;
+      const data = await r.json();
+      const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') || '';
+      if (text) return { answer: text, mode: 'gemini', model };
+      throw new Error(`Gemini API empty response (${model})`);
+    } catch (err) {
+      providerErrors.push(err.message);
+    }
   }
 
   if (process.env.OPENAI_API_KEY) {
-    const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-    const messages = [
-      { role: 'system', content: sys },
-      ...history.slice(-6).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.text || '') })),
-      { role: 'user', content: question },
-    ];
-    const r = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-      body: JSON.stringify({ model, messages, temperature: 0.2 }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!r.ok) throw new Error(`OpenAI API ${r.status}`);
-    const data = await r.json();
-    const text = data.choices?.[0]?.message?.content || '';
-    if (text) return { answer: text, mode: 'openai' };
+    try {
+      const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+      const messages = [
+        { role: 'system', content: sys },
+        ...history.slice(-6).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.text || '') })),
+        { role: 'user', content: question },
+      ];
+      const r = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+        body: JSON.stringify({ model, messages, temperature: 0.2 }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!r.ok) throw new Error(`OpenAI API ${r.status}`);
+      const data = await r.json();
+      const text = data.choices?.[0]?.message?.content || '';
+      if (text) return { answer: text, mode: 'openai', model };
+      throw new Error(`OpenAI API empty response (${model})`);
+    } catch (err) {
+      providerErrors.push(err.message);
+    }
   }
 
+  if (providerErrors.length) throw new Error(providerErrors.join(' | '));
   return { answer: deterministicAnalyst(analytics, question), mode: 'built_in' };
 }
 

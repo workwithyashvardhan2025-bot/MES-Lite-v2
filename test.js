@@ -504,6 +504,50 @@ const app = require('./server');
 
   const chatRes = await ok('POST', '/insights/chat', A, { question: 'Suggest goals and targets', lang: 'hi' });
   assert.ok(chatRes.answer && chatRes.answer.length > 10);
+
+  // Word-boundary + multi-topic regression checks on built-in analyst ("potential" must NOT trigger Purchasing)
+  const potentialGoalsChat = await ok('POST', '/insights/chat', A, { question: 'what potential business goals can I set?' });
+  assert.ok(potentialGoalsChat.answer.includes('Company Goals & AI Target Suggestions'), potentialGoalsChat.answer);
+  assert.ok(!potentialGoalsChat.answer.includes('Purchasing & Supplier Spend'), potentialGoalsChat.answer);
+
+  const multiTopicChat = await ok('POST', '/insights/chat', A, { question: 'production, spend, and customer shipments' });
+  assert.ok(multiTopicChat.answer.includes('Production & Work Orders'), multiTopicChat.answer);
+  assert.ok(multiTopicChat.answer.includes('Purchasing & Supplier Spend'), multiTopicChat.answer);
+  assert.ok(multiTopicChat.answer.includes('Customer Fulfillment & Shipments'), multiTopicChat.answer);
+
+  // Gemini 404 auto-discovery via ListModels
+  const realFetch = global.fetch;
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+  process.env.GEMINI_MODEL = 'models/retired-gemini-model';
+  const geminiCalls = [];
+  global.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('https://generativelanguage.googleapis.com/')) {
+      geminiCalls.push(u);
+      if (u.includes('/models/retired-gemini-model:generateContent')) {
+        return new Response(JSON.stringify({ error: { message: 'Model not found' } }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('/v1beta/models?key=')) {
+        return new Response(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('/models/gemini-2.5-flash:generateContent')) {
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Live Gemini verified answer' }] } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
+    return realFetch(url, opts);
+  };
+  try {
+    const geminiRes = await ok('POST', '/insights/chat', A, { question: 'what potential business goals can I set?' });
+    assert.strictEqual(geminiRes.mode, 'gemini');
+    assert.strictEqual(geminiRes.model, 'gemini-2.5-flash');
+    assert.strictEqual(geminiRes.answer, 'Live Gemini verified answer');
+    assert.strictEqual(geminiCalls.length, 3);
+  } finally {
+    global.fetch = realFetch;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_MODEL;
+  }
+
   await ok('DELETE', `/insights/goals/${insWithGoal.goals[0].id}`, A);
 
   console.log('ALL TESTS PASSED');

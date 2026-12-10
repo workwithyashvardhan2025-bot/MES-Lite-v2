@@ -51,7 +51,7 @@ const isOwner = () => state.user && state.user.role === 'owner';
 const isAdmin = () => state.user && (state.user.role === 'owner' || state.user.role === 'admin');
 const can = (...roles) => state.user && (isAdmin() || roles.includes(state.user.role));
 
-function logout() { localStorage.removeItem('token'); state.token = null; state.user = null; render(); }
+function logout() { localStorage.removeItem('token'); state.token = null; state.user = null; state.chatHistory = []; state.chatOpen = false; render(); }
 
 const PAGE_SIZE = 50;
 const tipsHidden = () => localStorage.getItem('hide_tips') === '1';
@@ -973,7 +973,12 @@ function wireCopilot() {
       const actBtns = (r.suggested_actions || []).slice(0, 2).map((a) => `<button type="button" class="sec" data-aiact="${esc(a.type)}" style="margin-top:6px;margin-right:6px;font-size:11.5px;padding:4px 8px">${esc(a.button)}</button>`).join('');
       const goalBtns = (r.suggested_goals || []).slice(0, 2).map((g) => `<button type="button" class="sec" data-aigoal='${esc(JSON.stringify(g))}' style="margin-top:6px;margin-right:6px;font-size:11.5px;padding:4px 8px">+ ${esc(g.title)}</button>`).join('');
       wait.className = 'msg a';
-      wait.innerHTML = mdText(r.answer) + (actBtns || goalBtns ? `<div style="margin-top:4px">${actBtns}${goalBtns}</div>` : '');
+      const modeHint = r.mode === 'built_in_fallback'
+        ? `<div class="muted" style="font-size:11px;margin-top:6px">Built-in analyst fallback${r.warning ? ` (${esc(r.warning)})` : ''}</div>`
+        : (r.mode === 'gemini' || r.mode === 'openai'
+          ? `<div class="muted" style="font-size:11px;margin-top:6px">Live AI (${esc(r.model || r.mode)})</div>`
+          : '');
+      wait.innerHTML = mdText(r.answer) + (actBtns || goalBtns ? `<div style="margin-top:4px">${actBtns}${goalBtns}</div>` : '') + modeHint;
       state.chatHistory.push({ role: 'user', text: q }, { role: 'assistant', text: r.answer });
       wait.querySelectorAll('[data-aiact]').forEach((b) => (b.onclick = act(async () => {
         const res = await post('/insights/act', { type: b.dataset.aiact });
