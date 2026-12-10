@@ -558,6 +558,119 @@ const app = require('./server');
 
   await ok('DELETE', `/insights/goals/${insWithGoal.goals[0].id}`, A);
 
+  // Auth config + Forgot Password + Reset Link + Google Sign-Up / Sign-In
+  const crypto = require('crypto');
+  const jwtLib = require('jsonwebtoken');
+
+  const cfg0 = await ok('GET', '/auth/config');
+  assert.strictEqual(cfg0.allow_public_signup, true);
+  assert.strictEqual(cfg0.google_client_id, null);
+  assert.strictEqual(cfg0.email_reset_enabled, false);
+
+  // Forgot password without email configured marks reset_requested for team admin
+  await ok('POST', '/auth/forgot-password', null, { email: 'ada@acme.test' });
+  const teamAfterReq = await ok('GET', '/users', A);
+  const adaRow = teamAfterReq.find((u) => u.email === 'ada@acme.test');
+  assert.strictEqual(adaRow.reset_requested, 1);
+
+  // Owner generates 1-time reset link for Ada (Admin cannot reset Owner)
+  await fails('POST', `/users/${a.user.id}/reset-link`, adm, {}, 403);
+  const admResetLink = await ok('POST', `/users/${adaRow.id}/reset-link`, A, {});
+  assert.ok(admResetLink.token && admResetLink.path.includes(admResetLink.token));
+
+  // Forgot password with Resend email provider mocked + full reset + token invalidation
+  let capturedEmailBody = null;
+  process.env.RESEND_API_KEY = 'test-resend-key';
+  const prevFetchForAuth = global.fetch;
+  global.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u === 'https://api.resend.com/emails') {
+      capturedEmailBody = JSON.parse(opts.body);
+      return new Response(JSON.stringify({ id: 'email-1' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return prevFetchForAuth(url, opts);
+  };
+  try {
+    const fpRes = await ok('POST', '/auth/forgot-password', null, { email: 'ada@acme.test' });
+    assert.strictEqual(fpRes.email_sent, true);
+    assert.ok(capturedEmailBody && capturedEmailBody.text.includes('#/reset-password?token='));
+    const emailedToken = capturedEmailBody.text.match(/Reset code:\s*([a-f0-9]+)/i)[1];
+
+    await fails('POST', '/auth/reset-password', null, { token: 'bogus-token', new_password: 'newpassword1' }, 400);
+    // Reset using full URL (tests URL token extraction too)
+    await ok('POST', '/auth/reset-password', null, { token: `https://mes.test/#/reset-password?token=${emailedToken}`, new_password: 'newpassword1' });
+    // Reusing reset token fails
+    await fails('POST', '/auth/reset-password', null, { token: emailedToken, new_password: 'newpassword2' }, 400);
+    // Old password & old JWT both invalidated
+    await fails('POST', '/auth/login', null, { email: 'ada@acme.test', password: 'password1' }, 401);
+    await fails('GET', '/me', adm, null, 401);
+    const adaNewLogin = await ok('POST', '/auth/login', null, { email: 'ada@acme.test', password: 'newpassword1' });
+    assert.strictEqual(adaNewLogin.user.role, 'admin');
+  } finally {
+    global.fetch = prevFetchForAuth;
+    delete process.env.RESEND_API_KEY;
+  }
+
+  // Google Sign-Up (new org) & Google Sign-In (existing user link)
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'g-kid-1', use: 'sig', alg: 'RS256' };
+  process.env.GOOGLE_CLIENT_ID = 'test-google-client-id';
+  const signGoogleJwt = (claims) => jwtLib.sign(claims, privateKey, {
+    algorithm: 'RS256',
+    audience: 'test-google-client-id',
+    issuer: 'https://accounts.google.com',
+    keyid: 'g-kid-1',
+    expiresIn: '5m',
+  });
+  global.fetch = async (url, opts) => {
+    if (String(url) === 'https://www.googleapis.com/oauth2/v3/certs') {
+      return new Response(JSON.stringify({ keys: [jwk] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+      });
+    }
+    return prevFetchForAuth(url, opts);
+  };
+  try {
+    const gTokenNew = signGoogleJwt({ sub: 'gsub-gamma-1', email: 'gowner@gamma.test', email_verified: true, name: 'Gita Owner' });
+    const gNeedSignup = await ok('POST', '/auth/google', null, { credential: gTokenNew });
+    assert.strictEqual(gNeedSignup.needs_signup, true);
+    assert.strictEqual(gNeedSignup.email, 'gowner@gamma.test');
+
+    const gCompleted = await ok('POST', '/auth/google/complete', null, {
+      signup_token: gNeedSignup.signup_token,
+      org_name: 'Gamma Mfg',
+      name: 'Gita Owner',
+      lang: 'hi',
+    });
+    assert.strictEqual(gCompleted.user.role, 'owner');
+    assert.strictEqual(gCompleted.user.lang, 'hi');
+    const gMe = await ok('GET', '/me', gCompleted.token);
+    assert.strictEqual(gMe.org, 'Gamma Mfg');
+
+    // Password login on Google-only account returns helpful 401
+    await fails('POST', '/auth/login', null, { email: 'gowner@gamma.test', password: 'anything123' }, 401);
+
+    // Returning Google login skips signup step
+    const gReturning = await ok('POST', '/auth/google', null, { credential: gTokenNew });
+    assert.ok(gReturning.token && !gReturning.needs_signup);
+
+    // Existing email/password user linking via Google Sign-In
+    const gTokenAnn = signGoogleJwt({ sub: 'gsub-ann-1', email: 'ann@acme.test', email_verified: true, name: 'Ann' });
+    const gAnnLogin = await ok('POST', '/auth/google', null, { credential: gTokenAnn });
+    assert.strictEqual(gAnnLogin.user.id, a.user.id);
+    assert.strictEqual(gAnnLogin.user.org_id, a.user.org_id);
+
+    // ALLOW_PUBLIC_SIGNUP=false blocks brand-new Google users
+    process.env.ALLOW_PUBLIC_SIGNUP = 'false';
+    const gTokenStranger = signGoogleJwt({ sub: 'gsub-stranger', email: 'stranger@new.test', email_verified: true, name: 'Stranger' });
+    await fails('POST', '/auth/google', null, { credential: gTokenStranger }, 403);
+  } finally {
+    global.fetch = prevFetchForAuth;
+    delete process.env.GOOGLE_CLIENT_ID;
+    delete process.env.ALLOW_PUBLIC_SIGNUP;
+  }
+
   console.log('ALL TESTS PASSED');
   server.close(); process.exit(0);
 })().catch((e) => { console.error('TEST FAILED:', e.stack); process.exit(1); });

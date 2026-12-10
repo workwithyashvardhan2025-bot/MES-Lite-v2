@@ -167,6 +167,12 @@ const NAV_GROUPS = [
 ];
 
 async function render() {
+  const rawHash = location.hash.replace(/^#\/?/, '');
+  const [hashRoute, hashQs = ''] = rawHash.split('?');
+  if (hashRoute === 'reset-password') {
+    const token = new URLSearchParams(hashQs).get('token') || '';
+    return viewAuth('reset', { token });
+  }
   if (!state.token) return viewAuth();
   if (!state.user) {
     try {
@@ -207,34 +213,187 @@ async function render() {
 window.addEventListener('hashchange', render);
 
 // ---------- auth ----------
-async function viewAuth(mode = 'login') {
+let gsiPromise = null;
+function loadGoogleGsi() {
+  if (window.google && window.google.accounts && window.google.accounts.id) return Promise.resolve(window.google.accounts.id);
+  if (gsiPromise) return gsiPromise;
+  gsiPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.onload = () => (window.google?.accounts?.id ? resolve(window.google.accounts.id) : reject(new Error('Google Sign-In failed to initialize')));
+    s.onerror = () => { gsiPromise = null; reject(new Error('Could not load Google Sign-In script')); };
+    document.head.appendChild(s);
+  });
+  return gsiPromise;
+}
+
+const GOOGLE_G_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"/></svg>`;
+
+async function viewAuth(mode = 'login', extra = {}) {
   if (!state.authConfig) {
-    try { state.authConfig = await get('/auth/config'); } catch { state.authConfig = { allow_public_signup: true }; }
+    try { state.authConfig = await get('/auth/config'); } catch { state.authConfig = { allow_public_signup: true, google_client_id: null, email_reset_enabled: false }; }
   }
   const canSignup = state.authConfig.allow_public_signup !== false;
-  if (!canSignup && mode === 'register') mode = 'login';
+  const googleClientId = state.authConfig.google_client_id;
+  if (!canSignup && (mode === 'register' || mode === 'google_signup')) mode = 'login';
+
+  const finishLogin = async (r) => {
+    state.token = r.token; state.user = r.user; localStorage.setItem('token', r.token);
+    if (r.user && r.user.lang) setLang(r.user.lang);
+    const me = await get('/me'); state.org = me.org;
+    location.hash = '#/dashboard'; render();
+  };
+
+  if (mode === 'forgot') {
+    $app.innerHTML = `<div class="auth"><div class="card"><div class="top"><h1 style="margin:0">MES-Lite</h1>${langSelectHtml()}</div>
+      <h2 style="margin:4px 0 6px">Reset password</h2>
+      <p class="muted" style="margin-top:0">Enter your account email to request a password reset.</p>
+      <form id="ff">
+        <label>Email<input name="email" type="email" required autocomplete="username" value="${esc(extra.email || '')}"></label>
+        <button style="width:100%">Request password reset</button>
+      </form>
+      <div id="fmsg" style="margin-top:12px"></div>
+      <div class="auth-links"><a href="#" id="backlogin">← Back to log in</a><a href="#" id="havetoken">Have a reset code?</a></div>
+    </div></div>`;
+    wireLangSelect(() => viewAuth('forgot', extra));
+    $('#backlogin').onclick = (e) => { e.preventDefault(); viewAuth('login'); };
+    $('#havetoken').onclick = (e) => { e.preventDefault(); viewAuth('reset'); };
+    $('#ff').onsubmit = act(async (e) => {
+      const r = await post('/auth/forgot-password', formData(e.target));
+      $('#fmsg').innerHTML = `<div class="guide" style="margin-bottom:0"><div>${esc(r.message)}</div><button type="button" class="sec" id="goreset" style="font-size:12px;padding:4px 9px">Enter code</button></div>`;
+      $('#goreset').onclick = () => viewAuth('reset');
+    });
+    return;
+  }
+
+  if (mode === 'reset') {
+    $app.innerHTML = `<div class="auth"><div class="card"><div class="top"><h1 style="margin:0">MES-Lite</h1>${langSelectHtml()}</div>
+      <h2 style="margin:4px 0 6px">Set new password</h2>
+      <form id="fr">
+        <label>Reset code<input name="token" required value="${esc(extra.token || '')}" placeholder="Paste reset code or link"></label>
+        <label>New password (min 8 characters)<input name="new_password" type="password" minlength="8" required autocomplete="new-password"></label>
+        <label>Confirm password<input name="confirm_password" type="password" minlength="8" required autocomplete="new-password"></label>
+        <button style="width:100%">Update password</button>
+      </form>
+      <div class="auth-links"><a href="#" id="backlogin">← Back to log in</a><a href="#" id="reqcode">Request reset code</a></div>
+    </div></div>`;
+    wireLangSelect(() => viewAuth('reset', extra));
+    $('#backlogin').onclick = (e) => {
+      e.preventDefault();
+      if (location.hash.startsWith('#/reset-password')) history.replaceState(null, '', location.pathname);
+      viewAuth('login');
+    };
+    $('#reqcode').onclick = (e) => { e.preventDefault(); viewAuth('forgot'); };
+    $('#fr').onsubmit = act(async (e) => {
+      const d = formData(e.target);
+      if (d.new_password !== d.confirm_password) throw new Error('Passwords do not match');
+      const r = await post('/auth/reset-password', { token: d.token, new_password: d.new_password });
+      if (location.hash.startsWith('#/reset-password')) history.replaceState(null, '', location.pathname);
+      toast(r.message || 'Password updated');
+      viewAuth('login');
+    });
+    return;
+  }
+
+  if (mode === 'google_signup') {
+    $app.innerHTML = `<div class="auth"><div class="card"><div class="top"><h1 style="margin:0">MES-Lite</h1>${langSelectHtml()}</div>
+      <h2 style="margin:4px 0 6px">Finish Google sign-up</h2>
+      <p class="muted" style="margin-top:0">Signed in as <b>${esc(extra.email || '')}</b></p>
+      <form id="fg">
+        <label>Company name<input name="org_name" required></label>
+        <label>Your name<input name="name" required value="${esc(extra.name || '')}"></label>
+        <button style="width:100%">Create company account</button>
+      </form>
+      <div class="auth-links"><a href="#" id="backlogin">← Back to log in</a></div>
+    </div></div>`;
+    wireLangSelect(() => viewAuth('google_signup', extra));
+    $('#backlogin').onclick = (e) => { e.preventDefault(); viewAuth('login'); };
+    $('#fg').onsubmit = act(async (e) => {
+      const d = formData(e.target);
+      const r = await post('/auth/google/complete', {
+        signup_token: extra.signup_token,
+        org_name: d.org_name,
+        name: d.name,
+        lang: getLang(),
+      });
+      await finishLogin(r);
+    });
+    return;
+  }
+
   $app.innerHTML = `<div class="auth"><div class="card"><div class="top"><h1 style="margin:0">MES-Lite</h1>${langSelectHtml()}</div>
     <p class="muted">Work orders, inventory and quality records for your shop floor.</p>
     <form id="f">
       ${mode === 'register' ? `<label>Company name<input name="org_name" required></label><label>Your name<input name="name" required></label>` : ''}
       <label>Email<input name="email" type="email" required autocomplete="username"></label>
       <label>Password${mode === 'register' ? ' (min 8 characters)' : ''}<input name="password" type="password" required autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}"></label>
+      ${mode === 'login' ? `<div style="text-align:right;margin:-4px 0 12px"><a href="#" id="fp" class="muted-link" style="font-size:12.5px">Forgot password?</a></div>` : ''}
       <button style="width:100%">${mode === 'register' ? 'Create company account' : 'Log in'}</button>
     </form>
-    ${canSignup ? `<p class="muted" style="margin-top:14px"><a href="#" id="sw">${mode === 'register' ? 'Have an account? Log in' : 'New company? Sign up'}</a></p>` : ''}
+    <div class="or-sep"><span>or</span></div>
+    <div id="gbtn" class="gbtn-wrap"></div>
+    <p id="ghint" class="muted" style="font-size:12px;margin:8px 0 0;display:none"></p>
+    ${canSignup ? `<p class="muted" style="margin-top:14px;margin-bottom:0"><a href="#" id="sw">${mode === 'register' ? 'Have an account? Log in' : 'New company? Sign up'}</a></p>` : ''}
   </div></div>`;
-  wireLangSelect(() => viewAuth(mode));
+  wireLangSelect(() => viewAuth(mode, extra));
   const sw = $('#sw');
   if (sw) sw.onclick = (e) => { e.preventDefault(); viewAuth(mode === 'login' ? 'register' : 'login'); };
+  const fp = $('#fp');
+  if (fp) fp.onclick = (e) => {
+    e.preventDefault();
+    const typedEmail = $('#f [name=email]')?.value?.trim() || '';
+    viewAuth('forgot', { email: typedEmail });
+  };
   $('#f').onsubmit = act(async (e) => {
     const payload = formData(e.target);
     if (mode === 'register') payload.lang = getLang();
     const r = await post(mode === 'register' ? '/auth/register' : '/auth/login', payload);
-    state.token = r.token; state.user = r.user; localStorage.setItem('token', r.token);
-    if (mode === 'login' && r.user && r.user.lang) setLang(r.user.lang);
-    const me = await get('/me'); state.org = me.org;
-    location.hash = '#/dashboard'; render();
+    await finishLogin(r);
   });
+
+  const gbtnEl = $('#gbtn');
+  const ghintEl = $('#ghint');
+  if (googleClientId) {
+    loadGoogleGsi().then((gsi) => {
+      if (!document.body.contains(gbtnEl)) return;
+      gsi.initialize({
+        client_id: googleClientId,
+        callback: async (resp) => {
+          try {
+            const orgInput = $('#f [name=org_name]');
+            const nameInput = $('#f [name=name]');
+            const r = await post('/auth/google', {
+              credential: resp.credential,
+              org_name: orgInput ? orgInput.value.trim() : undefined,
+              name: nameInput ? nameInput.value.trim() : undefined,
+              lang: getLang(),
+            });
+            if (r.needs_signup) return viewAuth('google_signup', r);
+            await finishLogin(r);
+          } catch (err) {
+            toast(err.message, true);
+          }
+        },
+      });
+      gsi.renderButton(gbtnEl, {
+        theme: 'outline',
+        size: 'large',
+        width: 332,
+        text: mode === 'register' ? 'signup_with' : 'continue_with',
+        shape: 'rectangular',
+      });
+    }).catch((err) => {
+      ghintEl.style.display = 'block';
+      ghintEl.textContent = err.message;
+    });
+  } else {
+    gbtnEl.innerHTML = `<button type="button" id="gmock" class="gfallback-btn">${GOOGLE_G_SVG}${esc(t(mode === 'register' ? 'Sign up with Google' : 'Continue with Google'))}</button>`;
+    $('#gmock').onclick = () => {
+      ghintEl.style.display = 'block';
+      ghintEl.textContent = 'Google Sign-In is ready on the backend—set GOOGLE_CLIENT_ID in the server environment variables (e.g., Render Environment) to enable live Google login & signup.';
+    };
+  }
 }
 
 // ---------- dashboard ----------
@@ -717,16 +876,26 @@ async function viewTeam(el) {
     <label>Role<select name="role">${roleSel}</select></label>
     <label>Temp password<input name="password" type="password" minlength="8" required></label><button>Add</button></form>
     <p class="muted">Planner: items, BOMs, work orders, stock · Operator: run work orders, stock, inspections · Quality: inspections and NCRs${isOwner() ? ' · Admin: operations/team without Owner Insights' : ''}.</p></div>
+  <div id="resetbox" style="display:none" class="guide"></div>
   <div class="card"><div class="tablewrap"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>
   ${users.map((u) => {
     const canEditRow = u.id !== state.user.id && (isOwner() || !['owner', 'admin'].includes(u.role));
     return `<tr><td>${esc(u.name)}</td><td>${esc(u.email)}</td><td>${canEditRow ? `<select data-role="${u.id}">${roleOpts.map((r) => `<option ${r === u.role ? 'selected' : ''}>${r}</option>`).join('')}</select>` : badge(u.role)}</td>
-      <td>${u.active ? 'Active' : '<span class="muted">Disabled</span>'}</td>
-      <td>${canEditRow ? `<button class="sec" data-tog="${u.id}" data-act="${u.active ? 0 : 1}">${u.active ? 'Disable' : 'Enable'}</button>` : ''}</td></tr>`;
+      <td>${u.active ? 'Active' : '<span class="muted">Disabled</span>'}${u.reset_requested ? ` <span class="badge b-in_progress">Reset requested</span>` : ''}</td>
+      <td style="white-space:nowrap">${canEditRow ? `${u.active ? `<button type="button" class="sec" data-rlink="${u.id}" style="margin-right:6px">Reset link</button>` : ''}<button class="sec" data-tog="${u.id}" data-act="${u.active ? 0 : 1}">${u.active ? 'Disable' : 'Enable'}</button>` : ''}</td></tr>`;
   }).join('')}</table></div></div>`;
   $('#f').onsubmit = act(async (e) => { await post('/users', formData(e.target)); viewTeam(el); }, 'User added');
   el.querySelectorAll('[data-role]').forEach((s) => (s.onchange = act(async () => { await put('/users/' + s.dataset.role, { role: s.value }); }, 'Role updated')));
   el.querySelectorAll('[data-tog]').forEach((b) => (b.onclick = act(async () => { await put('/users/' + b.dataset.tog, { active: b.dataset.act === '1' }); viewTeam(el); })));
+  el.querySelectorAll('[data-rlink]').forEach((b) => (b.onclick = act(async () => {
+    const res = await post('/users/' + b.dataset.rlink + '/reset-link', {});
+    const box = $('#resetbox');
+    box.style.display = 'flex';
+    box.innerHTML = `<div style="min-width:220px"><b>1-time reset link (30 min):</b><br><input id="rlinkval" readonly value="${esc(res.url)}" style="width:100%;margin-top:4px"></div><button type="button" class="sec" id="copyrlink">Copy link</button>`;
+    $('#copyrlink').onclick = async () => {
+      try { await navigator.clipboard.writeText(res.url); toast('Reset link copied'); } catch { $('#rlinkval').select(); toast('Copy from the box above'); }
+    };
+  })));
 }
 
 async function viewAudit(el, _, __, pg = { q: '', page: 0 }) {

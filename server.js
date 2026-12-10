@@ -150,6 +150,14 @@ CREATE TABLE IF NOT EXISTS company_goals (
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(org_id, metric)
 );
+CREATE TABLE IF NOT EXISTS password_resets (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL,
+  used_at TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 CREATE INDEX IF NOT EXISTS idx_items_org ON items(org_id);
 CREATE INDEX IF NOT EXISTS idx_mov_item ON stock_movements(org_id, item_id);
 CREATE INDEX IF NOT EXISTS idx_wo_org ON work_orders(org_id, status);
@@ -157,6 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_bom_parent ON bom_lines(org_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_po_org ON purchase_orders(org_id, status);
 CREATE INDEX IF NOT EXISTS idx_ship_org ON shipments(org_id, status);
 CREATE INDEX IF NOT EXISTS idx_goals_org ON company_goals(org_id);
+CREATE INDEX IF NOT EXISTS idx_pwd_resets_user ON password_resets(user_id);
 `);
 // non-destructive migrations for existing SQLite databases
 const movCols = new Set(db.prepare('PRAGMA table_info(stock_movements)').all().map((c) => c.name));
@@ -168,6 +177,7 @@ const userCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) =>
 if (!usersSql.includes("'owner'") || !userCols.has('lang')) {
   const hasLang = userCols.has('lang');
   const hasTv = userCols.has('token_version');
+  const hasGsub = userCols.has('google_sub');
   db.exec('PRAGMA foreign_keys = OFF;');
   const migrateUsers = db.transaction(() => {
     db.exec(`
@@ -176,11 +186,11 @@ if (!usersSql.includes("'owner'") || !userCols.has('lang')) {
         name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
         role TEXT NOT NULL CHECK(role IN ('owner','admin','planner','operator','quality')),
         active INTEGER NOT NULL DEFAULT 1, lang TEXT NOT NULL DEFAULT 'en',
-        token_version INTEGER NOT NULL DEFAULT 1,
+        token_version INTEGER NOT NULL DEFAULT 1, google_sub TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
-      INSERT INTO users_new (id,org_id,name,email,password_hash,role,active,lang,token_version,created_at)
-        SELECT id,org_id,name,email,password_hash,role,active,${hasLang ? "COALESCE(lang,'en')" : "'en'"},${hasTv ? 'COALESCE(token_version,1)' : '1'},created_at FROM users;
+      INSERT INTO users_new (id,org_id,name,email,password_hash,role,active,lang,token_version,google_sub,created_at)
+        SELECT id,org_id,name,email,password_hash,role,active,${hasLang ? "COALESCE(lang,'en')" : "'en'"},${hasTv ? 'COALESCE(token_version,1)' : '1'},${hasGsub ? 'google_sub' : 'NULL'},created_at FROM users;
       DROP TABLE users;
       ALTER TABLE users_new RENAME TO users;
     `);
@@ -196,9 +206,11 @@ if (!usersSql.includes("'owner'") || !userCols.has('lang')) {
     }
   });
   try { migrateUsers(); } finally { db.exec('PRAGMA foreign_keys = ON;'); }
-} else if (!userCols.has('token_version')) {
-  db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
+} else {
+  if (!userCols.has('token_version')) db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
+  if (!userCols.has('google_sub')) db.exec('ALTER TABLE users ADD COLUMN google_sub TEXT');
 }
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL');
 
 // ---------- helpers ----------
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -309,7 +321,11 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'");
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self' https://accounts.google.com; style-src 'self' 'unsafe-inline' https://accounts.google.com; img-src 'self' data: https:; connect-src 'self' https://accounts.google.com; frame-src 'self' https://accounts.google.com; frame-ancestors 'none'; base-uri 'self'"
+  );
   next();
 });
 app.use(express.json({ limit: '2mb' })); // CSV imports arrive as JSON text
@@ -348,7 +364,110 @@ const recordAttempt = (key) => {
 };
 
 // ----- auth -----
-app.get('/api/auth/config', wrap(() => ({ allow_public_signup: process.env.ALLOW_PUBLIC_SIGNUP !== 'false' })));
+const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const RESET_TTL_MS = 30 * 60 * 1000;
+const getGoogleClientId = () => (process.env.GOOGLE_CLIENT_ID || '').trim() || null;
+const hasEmailProvider = () => Boolean((process.env.RESEND_API_KEY || '').trim() || (process.env.EMAIL_WEBHOOK_URL || '').trim());
+
+function getPublicOrigin(req) {
+  const origin = req.get('origin');
+  if (origin && /^https?:\/\/[^/\s]+$/i.test(origin)) return origin;
+  const host = req.get('host');
+  if (host) return `${req.protocol}://${host}`;
+  return `http://localhost:${PORT}`;
+}
+
+async function sendResetEmail({ to, name, resetUrl, token }) {
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const webhookUrl = (process.env.EMAIL_WEBHOOK_URL || '').trim();
+  if (resendKey) {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${resendKey}` },
+      body: JSON.stringify({
+        from: (process.env.EMAIL_FROM || '').trim() || 'MES-Lite <onboarding@resend.dev>',
+        to: [to],
+        subject: 'Reset your MES-Lite password',
+        text: `Hi ${name},\n\nUse this link to reset your MES-Lite password (valid for 30 minutes):\n${resetUrl}\n\nReset code: ${token}\n\nIf you did not request this, you can ignore this email.`,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      throw new Error(`Email delivery failed (${r.status}${err?.message ? `: ${err.message}` : ''})`);
+    }
+    return true;
+  }
+  if (webhookUrl) {
+    const r = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'password_reset', to, name, reset_url: resetUrl, token }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) throw new Error(`Email webhook failed (${r.status})`);
+    return true;
+  }
+  return false;
+}
+
+const googleCertsCache = { keys: new Map(), expiresAt: 0 };
+
+async function getGooglePublicKey(kid) {
+  const now = Date.now();
+  if (!googleCertsCache.keys.has(kid) || now >= googleCertsCache.expiresAt) {
+    const r = await fetch('https://www.googleapis.com/oauth2/v3/certs', { signal: AbortSignal.timeout(10000) });
+    if (!r.ok) throw new HttpError(502, `Could not fetch Google signing certificates (${r.status})`);
+    const cc = r.headers.get('cache-control') || '';
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const ttlMs = (maxAgeMatch ? Number(maxAgeMatch[1]) : 3600) * 1000;
+    const data = await r.json().catch(() => ({}));
+    const nextKeys = new Map();
+    for (const jwk of data.keys || []) {
+      if (jwk.kid) nextKeys.set(jwk.kid, crypto.createPublicKey({ key: jwk, format: 'jwk' }));
+    }
+    googleCertsCache.keys = nextKeys;
+    googleCertsCache.expiresAt = now + ttlMs;
+  }
+  return googleCertsCache.keys.get(kid) || null;
+}
+
+async function verifyGoogleIdToken(credential, clientId) {
+  const decoded = jwt.decode(String(credential || ''), { complete: true });
+  const kid = decoded?.header?.kid;
+  if (!kid) throw new HttpError(401, 'Invalid Google credential');
+  const pubKey = await getGooglePublicKey(kid);
+  if (!pubKey) throw new HttpError(401, 'Unrecognized Google signing key');
+  let payload;
+  try {
+    payload = jwt.verify(String(credential), pubKey, {
+      algorithms: ['RS256'],
+      audience: clientId,
+      issuer: ['https://accounts.google.com', 'accounts.google.com'],
+    });
+  } catch {
+    throw new HttpError(401, 'Google token verification failed or expired');
+  }
+  const emailVerified = payload?.email_verified === true || payload?.email_verified === 'true';
+  const email = String(payload?.email || '').trim().toLowerCase();
+  const sub = String(payload?.sub || '').trim();
+  if (!sub || !email || !emailVerified) throw new HttpError(401, 'Google account email must be verified');
+  return { sub, email, name: String(payload?.name || '').trim() };
+}
+
+function createPasswordResetForUser(userId) {
+  const token = crypto.randomBytes(24).toString('hex');
+  const expiresAt = Date.now() + RESET_TTL_MS;
+  db.prepare('UPDATE password_resets SET used_at=COALESCE(used_at, CURRENT_TIMESTAMP) WHERE user_id=? AND used_at IS NULL').run(userId);
+  db.prepare('INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?,?,?)').run(userId, sha256(token), expiresAt);
+  return { token, expiresAt };
+}
+
+app.get('/api/auth/config', wrap(() => ({
+  allow_public_signup: process.env.ALLOW_PUBLIC_SIGNUP !== 'false',
+  google_client_id: getGoogleClientId(),
+  email_reset_enabled: hasEmailProvider(),
+})));
 
 app.post('/api/auth/register', wrap((req, res) => {
   if (process.env.ALLOW_PUBLIC_SIGNUP === 'false') {
@@ -378,10 +497,147 @@ app.post('/api/auth/login', wrap((req) => {
   const key = 'login|' + req.ip + '|' + email;
   if (limited(key, 10)) throw new HttpError(429, 'Too many attempts. Try again later.');
   const u = db.prepare('SELECT * FROM users WHERE email=?').get(email);
+  if (u && u.password_hash === '!GOOGLE_ONLY!') {
+    recordAttempt(key);
+    throw new HttpError(401, 'This account uses Google Sign-In. Click Continue with Google, or use Forgot password to set a password.');
+  }
   if (!u || !u.active || !bcrypt.compareSync((req.body.password || '').toString(), u.password_hash)) {
     recordAttempt(key); throw new HttpError(401, 'Invalid email or password');
   }
   return { token: sign(u), user: { id: u.id, org_id: u.org_id, name: u.name, email: u.email, role: u.role, lang: u.lang || 'en' } };
+}));
+
+app.post('/api/auth/forgot-password', wrap(async (req) => {
+  const email = str(req.body.email, 'Email').toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(email)) throw bad('Invalid email');
+  const key = 'fp|' + req.ip + '|' + email;
+  if (limited(key, 6)) throw new HttpError(429, 'Too many reset requests. Try again later.');
+  recordAttempt(key);
+
+  const u = db.prepare('SELECT id, org_id, name, email, active FROM users WHERE email=?').get(email);
+  const emailConfigured = hasEmailProvider();
+  if (u && u.active) {
+    const { token } = createPasswordResetForUser(u.id);
+    const resetUrl = `${getPublicOrigin(req)}/#/reset-password?token=${token}`;
+    if (emailConfigured) {
+      await sendResetEmail({ to: u.email, name: u.name, resetUrl, token });
+    }
+    db.prepare('INSERT INTO audit_log (org_id,user_id,entity,entity_id,action,detail) VALUES (?,?,?,?,?,?)')
+      .run(u.org_id, u.id, 'user', u.id, 'password_reset_requested', JSON.stringify({ email_sent: emailConfigured }));
+  }
+
+  return {
+    ok: true,
+    email_sent: emailConfigured,
+    message: emailConfigured
+      ? 'If an active account matches that email, a password reset link has been sent (valid for 30 minutes).'
+      : 'Email delivery is not configured on this server. A reset request was logged—ask your workspace Owner or Admin to generate a reset link from Team, or enter a reset code below.',
+  };
+}));
+
+app.post('/api/auth/reset-password', wrap((req) => {
+  let token = str(req.body.token, 'Reset code');
+  const tokenMatch = token.match(/[?&]token=([a-z0-9]+)/i);
+  if (tokenMatch) token = tokenMatch[1];
+  const next = (req.body.new_password || '').toString();
+  if (next.length < 8) throw bad('New password must be at least 8 characters');
+  const key = 'rp|' + req.ip;
+  if (limited(key, 10)) throw new HttpError(429, 'Too many attempts. Try again later.');
+
+  const row = db.prepare(`
+    SELECT pr.id, pr.user_id, u.org_id, u.active
+    FROM password_resets pr JOIN users u ON u.id=pr.user_id
+    WHERE pr.token_hash=? AND pr.used_at IS NULL AND pr.expires_at > ?
+  `).get(sha256(token), Date.now());
+  if (!row || !row.active) {
+    recordAttempt(key);
+    throw bad('Invalid or expired reset code');
+  }
+  const hash = bcrypt.hashSync(next, 10);
+  db.transaction(() => {
+    db.prepare('UPDATE password_resets SET used_at=CURRENT_TIMESTAMP WHERE id=?').run(row.id);
+    db.prepare('UPDATE users SET password_hash=?, token_version=token_version+1 WHERE id=?').run(hash, row.user_id);
+    db.prepare('INSERT INTO audit_log (org_id,user_id,entity,entity_id,action,detail) VALUES (?,?,?,?,?,?)')
+      .run(row.org_id, row.user_id, 'user', row.user_id, 'password_reset', null);
+  })();
+  return { ok: true, message: 'Password updated. You can now log in with your new password.' };
+}));
+
+app.post('/api/auth/google', wrap(async (req) => {
+  const clientId = getGoogleClientId();
+  if (!clientId) throw new HttpError(503, 'Google Sign-In is not configured on this server (set GOOGLE_CLIENT_ID).');
+  const key = 'gauth|' + req.ip;
+  if (limited(key, 20)) throw new HttpError(429, 'Too many attempts. Try again later.');
+  recordAttempt(key);
+
+  const g = await verifyGoogleIdToken(req.body.credential, clientId);
+  const existing = db.prepare('SELECT * FROM users WHERE google_sub=? OR email=?').get(g.sub, g.email);
+  if (existing) {
+    if (!existing.active) throw new HttpError(403, 'Account is disabled. Contact your workspace owner or admin.');
+    if (existing.google_sub && existing.google_sub !== g.sub) {
+      throw new HttpError(403, 'This email is already linked to another Google account.');
+    }
+    if (!existing.google_sub) {
+      db.prepare('UPDATE users SET google_sub=? WHERE id=?').run(g.sub, existing.id);
+    }
+    return {
+      token: sign(existing),
+      user: { id: existing.id, org_id: existing.org_id, name: existing.name, email: existing.email, role: existing.role, lang: existing.lang || 'en' },
+    };
+  }
+
+  if (process.env.ALLOW_PUBLIC_SIGNUP === 'false') {
+    throw new HttpError(403, 'Public registration is disabled. Ask an owner or admin to create your account first.');
+  }
+
+  const orgName = str(req.body.org_name, 'Company name', false);
+  const lang = LANGS.includes(req.body.lang) ? req.body.lang : 'en';
+  if (!orgName) {
+    const signupToken = jwt.sign(
+      { purpose: 'google_signup', sub: g.sub, email: g.email, name: g.name || g.email.split('@')[0] },
+      SECRET,
+      { expiresIn: '15m' }
+    );
+    return { needs_signup: true, signup_token: signupToken, email: g.email, name: g.name || g.email.split('@')[0] };
+  }
+
+  const displayName = str(req.body.name, 'Your name', false) || g.name || g.email.split('@')[0];
+  const u = db.transaction(() => {
+    const orgId = db.prepare('INSERT INTO orgs (name) VALUES (?)').run(orgName).lastInsertRowid;
+    const uid = db.prepare('INSERT INTO users (org_id,name,email,password_hash,role,lang,google_sub) VALUES (?,?,?,?,?,?,?)')
+      .run(orgId, displayName, g.email, '!GOOGLE_ONLY!', 'owner', lang, g.sub).lastInsertRowid;
+    return db.prepare('SELECT id,org_id,name,email,role,lang,token_version FROM users WHERE id=?').get(uid);
+  })();
+  return { token: sign(u), user: { id: u.id, org_id: u.org_id, name: u.name, email: u.email, role: u.role, lang: u.lang } };
+}));
+
+app.post('/api/auth/google/complete', wrap((req) => {
+  if (process.env.ALLOW_PUBLIC_SIGNUP === 'false') {
+    throw new HttpError(403, 'Public registration is disabled. Ask an owner or admin to create your account.');
+  }
+  let payload;
+  try {
+    payload = jwt.verify(String(req.body.signup_token || ''), SECRET);
+  } catch {
+    throw new HttpError(401, 'Google sign-up session expired. Please try Google sign-up again.');
+  }
+  if (!payload || payload.purpose !== 'google_signup' || !payload.sub || !payload.email) {
+    throw new HttpError(401, 'Invalid Google sign-up session');
+  }
+  const email = String(payload.email).toLowerCase();
+  if (db.prepare('SELECT 1 FROM users WHERE google_sub=? OR email=?').get(payload.sub, email)) {
+    throw bad('This email is already registered. Please log in instead.');
+  }
+  const orgName = str(req.body.org_name, 'Company name');
+  const displayName = str(req.body.name, 'Your name', false) || payload.name || email.split('@')[0];
+  const lang = LANGS.includes(req.body.lang) ? req.body.lang : 'en';
+  const u = db.transaction(() => {
+    const orgId = db.prepare('INSERT INTO orgs (name) VALUES (?)').run(orgName).lastInsertRowid;
+    const uid = db.prepare('INSERT INTO users (org_id,name,email,password_hash,role,lang,google_sub) VALUES (?,?,?,?,?,?,?)')
+      .run(orgId, displayName, email, '!GOOGLE_ONLY!', 'owner', lang, payload.sub).lastInsertRowid;
+    return db.prepare('SELECT id,org_id,name,email,role,lang,token_version FROM users WHERE id=?').get(uid);
+  })();
+  return { token: sign(u), user: { id: u.id, org_id: u.org_id, name: u.name, email: u.email, role: u.role, lang: u.lang } };
 }));
 
 app.get('/api/me', auth, wrap((req) => {
@@ -402,7 +658,10 @@ app.post('/api/auth/change-password', auth, wrap((req) => {
   const next = (req.body.new_password || '').toString();
   if (next.length < 8) throw bad('New password must be at least 8 characters');
   const u = db.prepare('SELECT id, password_hash FROM users WHERE id=?').get(req.user.id);
-  if (!u || !bcrypt.compareSync(cur, u.password_hash)) throw bad('Current password is incorrect');
+  if (!u || u.password_hash === '!GOOGLE_ONLY!') {
+    throw bad('This account uses Google Sign-In. Use Forgot password or a reset link to set a local password.');
+  }
+  if (!bcrypt.compareSync(cur, u.password_hash)) throw bad('Current password is incorrect');
   db.prepare('UPDATE users SET password_hash=?, token_version=token_version+1 WHERE id=?').run(bcrypt.hashSync(next, 10), req.user.id);
   const updated = db.prepare('SELECT id, token_version FROM users WHERE id=?').get(req.user.id);
   audit(req, 'user', req.user.id, 'change_password');
@@ -416,8 +675,14 @@ app.post('/api/auth/logout-all', auth, wrap((req) => {
 }));
 
 // ----- users (owner / admin) -----
-app.get('/api/users', auth, role(), wrap((req) =>
-  db.prepare('SELECT id,name,email,role,active,lang,created_at FROM users WHERE org_id=? ORDER BY id').all(req.user.org_id)));
+app.get('/api/users', auth, role(), wrap((req) => {
+  const now = Date.now();
+  return db.prepare(`
+    SELECT u.id,u.name,u.email,u.role,u.active,u.lang,u.created_at,
+      EXISTS(SELECT 1 FROM password_resets pr WHERE pr.user_id=u.id AND pr.used_at IS NULL AND pr.expires_at > ?) AS reset_requested
+    FROM users u WHERE u.org_id=? ORDER BY u.id
+  `).all(now, req.user.org_id);
+}));
 
 app.post('/api/users', auth, role(), wrap((req) => {
   const name = str(req.body.name, 'Name'), email = str(req.body.email, 'Email').toLowerCase();
@@ -432,6 +697,19 @@ app.post('/api/users', auth, role(), wrap((req) => {
     .run(req.user.org_id, name, email, bcrypt.hashSync(pw, 10), r).lastInsertRowid;
   audit(req, 'user', id, 'create', { email, role: r });
   return { id };
+}));
+
+app.post('/api/users/:id/reset-link', auth, role(), wrap((req) => {
+  const u = db.prepare('SELECT id, org_id, name, email, role, active FROM users WHERE id=? AND org_id=?').get(req.params.id, req.user.org_id);
+  if (!u) throw new HttpError(404, 'User not found');
+  if (!u.active) throw bad('Cannot reset password for a disabled user');
+  if (req.user.role === 'admin' && ['owner', 'admin'].includes(u.role)) {
+    throw new HttpError(403, 'Only the owner can reset owner or admin passwords');
+  }
+  const { token, expiresAt } = createPasswordResetForUser(u.id);
+  const path = `/#/reset-password?token=${token}`;
+  audit(req, 'user', u.id, 'admin_reset_link', { email: u.email });
+  return { ok: true, token, path, url: `${getPublicOrigin(req)}${path}`, expires_at: expiresAt, expires_in_min: 30 };
 }));
 
 app.put('/api/users/:id', auth, role(), wrap((req) => {

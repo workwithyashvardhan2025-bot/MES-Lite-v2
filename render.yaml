@@ -17,6 +17,12 @@ services:
         value: "true"
       - key: GEMINI_API_KEY
         sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
       - key: BACKUP_INTERVAL_MIN
         value: "60"
 # Note: Render Free tier has an ephemeral filesystem (data.db resets on restart/sleep;
