@@ -462,7 +462,7 @@ async function viewOperatorDashboard(el, d) {
       : '<p class="muted">No released or running work orders on the floor right now.</p>'}</div>
   <div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Shipments ready to dispatch</h2><a href="#/ship">Open shipments →</a></div>
     ${(d.draft_shipments || []).length ? `<div class="tablewrap"><table><tr><th>Shipment #</th><th>Customer</th><th class="right">Lines</th><th></th></tr>
-      ${d.draft_shipments.map((s) => `<tr><td><b>${esc(s.number)}</b></td><td>${esc(s.customer_name)}</td><td class="right">${s.line_count}</td><td><a href="#/ship/${s.id}">Dispatch →</a></td></tr>`).join('')}</table></div>`
+      ${d.draft_shipments.map((s) => `<tr><td><b>${esc(s.number)}</b></td><td>${esc(s.customer_name)}</td><td class="right">${s.line_count}</td><td style="white-space:nowrap"><a href="#/ship/${s.id}?print=1" style="margin-right:10px">Print Bill</a><a href="#/ship/${s.id}">Dispatch →</a></td></tr>`).join('')}</table></div>`
       : '<p class="muted">No draft shipments awaiting dispatch.</p>'}</div>
   ${heldLotsCardHtml(d.held_lots)}`;
   el.querySelectorAll('[data-start]').forEach((b) => (b.onclick = act(async () => {
@@ -1187,8 +1187,9 @@ async function viewShipments(el, arg, _, pg = { q: '', status: '', page: 0 }) {
     <div class="row" style="margin-top:8px"><button type="button" class="sec" id="addshl">+ Add line</button><button ${activeCusts.length && activeItems.length ? '' : 'disabled'}>Create shipment &amp; bill</button></div>
     ${activeCusts.length ? '' : '<p class="muted">Add a customer below first.</p>'}</form></div>` : ''}
   <div class="card"><h2>Shipments</h2>${pagerHtml(pg.q, pg.page, hasMore, 'Search SHP#, INV#, customer or tracking…', `<select name="status">${stOpts}</select>`)}
-    <div class="tablewrap"><table><tr><th>Shipment #</th><th>Invoice #</th><th>Customer</th><th>Status</th><th>Ship date</th><th>Tracking</th><th class="right">Bill total</th></tr>
-    ${ships.map((s) => `<tr class="click" data-id="${s.id}"><td><b>${esc(s.number)}</b></td><td><code>${esc(s.invoice_number || '')}</code></td><td>${esc(s.customer_name)}</td><td>${badge(s.status)}</td><td>${esc(s.ship_date)}</td><td>${esc(s.tracking)}</td><td class="right">${s.grand_total > 0 ? inr(s.grand_total) : '<span class="muted">—</span>'}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No shipments found.</td></tr>'}
+    <div class="tablewrap"><table><tr><th>Shipment #</th><th>Invoice #</th><th>Customer</th><th>Status</th><th>Ship date</th><th>Tracking</th><th class="right">Bill total</th><th></th></tr>
+    ${ships.map((s) => `<tr class="click" data-id="${s.id}"><td><b>${esc(s.number)}</b></td><td><code>${esc(s.invoice_number || '')}</code></td><td>${esc(s.customer_name)}</td><td>${badge(s.status)}</td><td>${esc(s.ship_date)}</td><td>${esc(s.tracking)}</td><td class="right">${s.grand_total > 0 ? inr(s.grand_total) : '<span class="muted">—</span>'}</td>
+      <td class="right" style="white-space:nowrap">${s.status !== 'cancelled' ? `<button type="button" class="sec" data-pbtn="${s.id}" style="padding:4px 10px;font-size:12px">Print Bill</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">No shipments found.</td></tr>'}
     </table></div></div>
   <div class="card"><h2>Customers</h2>
     ${can('planner') ? `<form id="fcust" class="inline" style="margin-bottom:12px">
@@ -1204,6 +1205,10 @@ async function viewShipments(el, arg, _, pg = { q: '', status: '', page: 0 }) {
     </table></div><div id="ceditbox"></div></div>`;
   wirePager(el, pg, () => viewShipments(el, null, null, pg));
   el.querySelectorAll('tr.click').forEach((r) => (r.onclick = () => (location.hash = '#/ship/' + r.dataset.id)));
+  el.querySelectorAll('[data-pbtn]').forEach((b) => (b.onclick = (e) => {
+    e.stopPropagation();
+    location.hash = '#/ship/' + b.dataset.pbtn + '?print=1';
+  }));
   const shl = $('#shlines');
   if (shl) {
     const firstPrice = activeItems.length ? priceMap[String(activeItems[0].id)] || 0 : 0;
@@ -1259,7 +1264,9 @@ async function viewShipments(el, arg, _, pg = { q: '', status: '', page: 0 }) {
   }));
 }
 
-async function viewShipmentDetail(el, id) {
+async function viewShipmentDetail(el, rawId) {
+  const [id, qs = ''] = String(rawId).split('?');
+  const autoPrint = new URLSearchParams(qs).get('print') === '1';
   const sh = await get('/shipments/' + id);
   const reload = () => viewShipmentDetail(el, id);
   const shNext = 'ship_' + sh.status;
@@ -1268,7 +1275,7 @@ async function viewShipmentDetail(el, id) {
   const bill = sh.bill || { invoice_number: sh.invoice_number || sh.number, invoice_date: sh.ship_date || '', payment_terms: '', tax_label: 'GST', subtotal: 0, discount_total: 0, taxable_total: 0, tax_total: 0, shipping_charge: 0, grand_total: 0 };
   const canEditBill = sh.status !== 'cancelled' && can('planner');
 
-  el.innerHTML = `<div class="top no-print"><h1>${esc(sh.number)} ${badge(sh.status)}</h1><div class="row"><button type="button" id="printbill">Print / Save Bill PDF</button>${canEditBill ? '<button type="button" class="sec" id="editbillbtn">Edit Bill &amp; Prices</button>' : ''}<a href="#/ship"><button type="button" class="sec">← All shipments</button></a></div></div>
+  el.innerHTML = `<div class="top no-print"><h1>${esc(sh.number)} ${badge(sh.status)}</h1><div class="row"><button type="button" id="printbill">Print Bill</button>${canEditBill ? '<button type="button" class="sec" id="editbillbtn">Edit Bill &amp; Prices</button>' : ''}<a href="#/ship"><button type="button" class="sec">← All shipments</button></a></div></div>
   ${stepperHtml(['draft', 'shipped'], sh.status)}
   ${nextHint(shNext)}
   <div class="card no-print"><p>Customer: <b>${esc(cust.name)}</b> · Invoice: <code>${esc(bill.invoice_number)}</code> · Total: <b>${inr(bill.grand_total)}</b>${sh.ship_date ? ' · Ship date ' + esc(sh.ship_date) : ''}${sh.tracking ? ' · Tracking <code>' + esc(sh.tracking) + '</code>' : ''}</p>
@@ -1297,6 +1304,10 @@ async function viewShipmentDetail(el, id) {
   </form></div>` : ''}
 
   <div id="invwrap"><div class="inv-sheet">
+    <div class="no-print" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">
+      <span class="muted" style="font-size:12px">Detailed Customer Bill Preview</span>
+      <button type="button" class="sec" id="printbill2" style="padding:4px 12px;font-size:12.5px">Print Bill / Save PDF</button>
+    </div>
     <div class="inv-head">
       <div>
         <div style="font-size:11px;font-weight:700;letter-spacing:.8px;color:var(--muted);text-transform:uppercase">Tax Invoice / Detailed Bill</div>
@@ -1365,11 +1376,17 @@ async function viewShipmentDetail(el, id) {
   ${sh.movements.length ? `<div class="card no-print"><h2>Shipped lots (traceability)</h2><div class="tablewrap"><table><tr><th>When</th><th>Item</th><th class="right">Qty</th><th>Lot</th><th>By</th></tr>
     ${sh.movements.map((m) => `<tr><td>${dt(m.created_at)}</td><td>${esc(m.sku)}</td><td class="right">${num(m.qty)}</td><td>${m.lot ? traceLink(m.item_id, m.lot, m.lot) : '<span class="muted">(no lot)</span>'}</td><td>${esc(m.user_name)}</td></tr>`).join('')}</table></div></div>` : ''}`;
 
-  $('#printbill').onclick = () => {
+  const triggerPrint = () => {
     document.body.classList.add('printing-invoice');
     window.print();
     setTimeout(() => document.body.classList.remove('printing-invoice'), 500);
   };
+  $('#printbill').onclick = triggerPrint;
+  $('#printbill2').onclick = triggerPrint;
+  if (autoPrint) {
+    history.replaceState(null, '', '#/ship/' + id);
+    setTimeout(triggerPrint, 120);
+  }
   const editBtn = $('#editbillbtn');
   if (editBtn) {
     const box = $('#inv-edit-box');
