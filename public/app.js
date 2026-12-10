@@ -81,7 +81,7 @@ function stepperHtml(steps, current) {
 const nextHint = (key) => `<div class="nextbox">${(guide().next || {})[key] || ''}</div>`;
 
 function setupChecklistHtml(s) {
-  if (!s) return '';
+  if (!s || !can('planner')) return '';
   const allDone = s.items > 0 && s.boms > 0 && s.movements > 0 && s.work_orders > 0 && (s.inspections > 0 || s.shipments > 0);
   if (allDone || localStorage.getItem('hide_setup') === '1') return '';
   const c = guide().checklist;
@@ -153,11 +153,26 @@ function wirePager(root, stateObj, reload) {
 
 // ---------- routing ----------
 const routes = {
-  dashboard: ['Dashboard', viewDashboard], insights: ['Owner Insights', viewInsights, 'owner'], items: ['Items', viewItems], stock: ['Inventory', viewStock],
-  wo: ['Work Orders', viewWorkOrders], po: ['Purchasing', viewPurchasing], ship: ['Shipments', viewShipments], quality: ['Quality', viewQuality], trace: ['Traceability', viewTrace], data: ['Import / Export', viewData], team: ['Team', viewTeam, 'admin'], audit: ['Audit log', viewAudit, 'admin'], account: ['Account', viewAccount, false, true],
+  dashboard: ['Dashboard', viewDashboard],
+  insights: ['Owner Insights', viewInsights, 'owner'],
+  items: ['Items', viewItems, ['owner', 'admin', 'planner']],
+  stock: ['Inventory', viewStock, ['owner', 'admin', 'planner', 'operator', 'quality']],
+  wo: ['Work Orders', viewWorkOrders, ['owner', 'admin', 'planner', 'operator', 'quality']],
+  po: ['Purchasing', viewPurchasing, ['owner', 'admin', 'planner']],
+  ship: ['Shipments', viewShipments, ['owner', 'admin', 'planner', 'operator']],
+  quality: ['Quality', viewQuality, ['owner', 'admin', 'planner', 'operator', 'quality']],
+  trace: ['Traceability', viewTrace, ['owner', 'admin', 'planner', 'operator', 'quality']],
+  data: ['Import / Export', viewData, ['owner', 'admin', 'planner']],
+  team: ['Team', viewTeam, ['owner', 'admin']],
+  audit: ['Audit log', viewAudit, ['owner', 'admin']],
+  account: ['Account', viewAccount, false, true],
 };
 const hashParts = () => location.hash.replace(/^#\/?/, '').split('/');
-const canRoute = (r) => !r[2] || (r[2] === 'owner' ? isOwner() : isAdmin());
+const canRoute = (r) => {
+  if (!r[2]) return true;
+  if (Array.isArray(r[2])) return Boolean(state.user && r[2].includes(state.user.role));
+  return r[2] === 'owner' ? isOwner() : isAdmin();
+};
 
 const NAV_GROUPS = [
   ['Operations', ['dashboard', 'insights', 'wo', 'stock', 'items']],
@@ -397,29 +412,166 @@ async function viewAuth(mode = 'login', extra = {}) {
 }
 
 // ---------- dashboard ----------
+function heldLotsCardHtml(heldLots, showEmpty = false) {
+  if (!heldLots.length && !showEmpty) return '';
+  return `<div class="card" style="margin-top:16px"><h2>Lots on quality hold</h2>${heldLots.length
+    ? `<div class="tablewrap"><table><tr><th>SKU</th><th>Lot</th><th class="right">Quantity held</th><th>Reason</th><th></th></tr>
+      ${heldLots.map((l) => `<tr><td>${esc(l.sku)}</td><td>${esc(l.lot)}</td><td class="right neg">${num(l.balance)} ${esc(l.uom)}</td><td>${esc(l.hold_reason)}</td><td><a href="#/quality">Review →</a></td></tr>`).join('')}</table></div>`
+    : '<p class="muted">No lots on quality hold.</p>'}</div>`;
+}
+
+function lowStockCardHtml(lowStock, actionHref = '') {
+  return `<div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Low stock (at or below reorder point)</h2>${actionHref && lowStock.length ? `<a href="${actionHref}">Order stock →</a>` : ''}</div>
+    ${lowStock.length ? `<div class="tablewrap"><table><tr><th>SKU</th><th>Name</th><th class="right">On hand</th><th class="right">Reorder point</th></tr>
+      ${lowStock.map((i) => `<tr><td>${esc(i.sku)}</td><td>${esc(i.name)}</td><td class="right neg">${num(i.on_hand)} ${esc(i.uom)}</td><td class="right">${num(i.reorder_point)}</td></tr>`).join('')}</table></div>`
+      : '<p class="muted">Nothing is low right now.</p>'}</div>`;
+}
+
+function openNcrsCardHtml(openNcrs, showEmpty = false) {
+  if (!openNcrs.length && !showEmpty) return '';
+  return `<div class="card" style="margin-top:16px"><h2>Open NCRs</h2>${openNcrs.length
+    ? `<div class="tablewrap"><table><tr><th>NCR #</th><th>Severity</th><th>SKU / WO</th><th>Title</th><th></th></tr>
+      ${openNcrs.map((n) => `<tr><td><b>${esc(n.number)}</b></td><td>${badge(n.severity)}</td><td>${esc(n.sku || n.wo_number || '—')}</td><td>${esc(n.title)}</td><td><a href="#/quality">Open →</a></td></tr>`).join('')}</table></div>`
+    : '<p class="muted">No open NCRs.</p>'}</div>`;
+}
+
+async function viewOperatorDashboard(el, d) {
+  const w = d.work_orders;
+  const floorWos = (d.active_work_orders || []).filter((x) => x.status === 'in_progress' || x.status === 'released');
+  el.innerHTML = `<div class="top"><h1>Dashboard</h1><span class="badge">Operator · Shop Floor</span></div>
+  ${guideBanner('dashboard')}
+  <div class="row" style="margin-bottom:14px">
+    <a href="#/wo"><button type="button">Work Orders</button></a>
+    <a href="#/stock"><button type="button" class="sec">Record movement</button></a>
+    <a href="#/quality"><button type="button" class="sec">Record inspection</button></a>
+    <a href="#/ship"><button type="button" class="sec">Shipments</button></a>
+    <a href="#/trace"><button type="button" class="sec">Traceability</button></a>
+  </div>
+  <div class="grid">
+    <div class="stat"><div class="n">${w.in_progress}</div><div class="l">Running now</div></div>
+    <div class="stat"><div class="n">${w.released}</div><div class="l">Ready to start</div></div>
+    <div class="stat"><div class="n ${d.overdue ? 'neg' : ''}">${d.overdue}</div><div class="l">Overdue</div></div>
+    <div class="stat"><div class="n">${(d.draft_shipments || []).length}</div><div class="l">Ready-to-ship drafts</div></div>
+  </div>
+  <div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Floor work orders</h2><a href="#/wo">View all →</a></div>
+    ${floorWos.length ? `<div class="tablewrap"><table><tr><th>WO #</th><th>Product</th><th class="right">Qty</th><th>Due</th><th>Status</th><th></th></tr>
+      ${floorWos.map((x) => `<tr><td><a href="#/wo/${x.id}"><b>${esc(x.number)}</b></a></td><td>${esc(x.sku)} – ${esc(x.item_name)}</td><td class="right">${num(x.qty)} ${esc(x.uom)}</td>
+        <td class="${x.is_overdue ? 'neg' : ''}">${esc(x.due_date || '—')}</td>
+        <td>${badge(x.status)}${x.is_blocked ? ' <span class="badge b-on_hold">Short stock</span>' : ''}</td>
+        <td style="white-space:nowrap">${x.status === 'released' ? `<button type="button" class="sec" data-start="${x.id}" style="padding:4px 10px;font-size:12px">Start</button> ` : ''}<a href="#/wo/${x.id}">${x.status === 'in_progress' ? 'Complete →' : 'Open →'}</a></td></tr>`).join('')}</table></div>`
+      : '<p class="muted">No released or running work orders on the floor right now.</p>'}</div>
+  <div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Shipments ready to dispatch</h2><a href="#/ship">Open shipments →</a></div>
+    ${(d.draft_shipments || []).length ? `<div class="tablewrap"><table><tr><th>Shipment #</th><th>Customer</th><th class="right">Lines</th><th></th></tr>
+      ${d.draft_shipments.map((s) => `<tr><td><b>${esc(s.number)}</b></td><td>${esc(s.customer_name)}</td><td class="right">${s.line_count}</td><td><a href="#/ship/${s.id}">Dispatch →</a></td></tr>`).join('')}</table></div>`
+      : '<p class="muted">No draft shipments awaiting dispatch.</p>'}</div>
+  ${heldLotsCardHtml(d.held_lots)}`;
+  el.querySelectorAll('[data-start]').forEach((b) => (b.onclick = act(async () => {
+    await post(`/work-orders/${b.dataset.start}/start`, {});
+    viewDashboard(el);
+  }, 'Work order started')));
+}
+
+async function viewQualityDashboard(el, d) {
+  el.innerHTML = `<div class="top"><h1>Dashboard</h1><span class="badge">Quality &amp; Compliance</span></div>
+  ${guideBanner('dashboard')}
+  <div class="row" style="margin-bottom:14px">
+    <a href="#/quality"><button type="button">Record inspection</button></a>
+    <a href="#/trace"><button type="button" class="sec">Traceability</button></a>
+    <button type="button" class="sec" id="qexp-insp">Export Inspections CSV</button>
+    <button type="button" class="sec" id="qexp-ncr">Export NCRs CSV</button>
+  </div>
+  <div class="grid">
+    <div class="stat"><div class="n ${d.ncrs.open ? 'neg' : ''}">${d.ncrs.open}</div><div class="l">Open NCRs</div></div>
+    <div class="stat"><div class="n ${d.held_lots.length ? 'neg' : ''}">${d.held_lots.length}</div><div class="l">Lots on quality hold</div></div>
+    <div class="stat"><div class="n">${d.pending_lots_count || 0}</div><div class="l">Lots pending inspection</div></div>
+    <div class="stat"><div class="n">${d.inspections_30d.pass_rate == null ? '–' : d.inspections_30d.pass_rate + '%'}</div><div class="l">Inspection pass rate (30d · ${d.inspections_30d.pass} pass / ${d.inspections_30d.fail} fail)</div></div>
+    <div class="stat"><div class="n">${d.output_30d.scrap_rate == null ? '0%' : d.output_30d.scrap_rate + '%'}</div><div class="l">Scrap rate (30d)</div></div>
+  </div>
+  ${heldLotsCardHtml(d.held_lots, true)}
+  <div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Lots pending inspection</h2><a href="#/quality">Inspect lots →</a></div>
+    ${(d.pending_lots || []).length ? `<div class="tablewrap"><table><tr><th>SKU</th><th>Name</th><th>Lot</th><th class="right">Balance</th><th></th></tr>
+      ${d.pending_lots.map((l) => `<tr><td>${esc(l.sku)}</td><td>${esc(l.name)}</td><td>${esc(l.lot)}</td><td class="right">${num(l.balance)} ${esc(l.uom)}</td><td><a href="#/quality">Inspect →</a></td></tr>`).join('')}</table></div>`
+      : '<p class="muted">No lots waiting for inspection.</p>'}</div>
+  ${openNcrsCardHtml(d.open_ncrs || [], true)}`;
+  $('#qexp-insp').onclick = act(() => exportCsv('inspections'));
+  $('#qexp-ncr').onclick = act(() => exportCsv('ncrs'));
+}
+
+async function viewPlannerDashboard(el, d) {
+  const w = d.work_orders;
+  const blockedIds = new Set((d.blocked_wos || []).map((x) => x.id));
+  el.innerHTML = `<div class="top"><h1>Dashboard</h1><span class="badge">Production Planning</span></div>
+  ${setupChecklistHtml(d.setup)}
+  ${guideBanner('dashboard')}
+  <div class="row" style="margin-bottom:14px">
+    <a href="#/wo"><button type="button">Work Orders</button></a>
+    <a href="#/po"><button type="button" class="sec">Purchasing</button></a>
+    <a href="#/items"><button type="button" class="sec">Items &amp; BOMs</button></a>
+    <a href="#/data"><button type="button" class="sec">Import / Export</button></a>
+  </div>
+  <div class="grid">
+    <div class="stat"><div class="n">${w.planned}</div><div class="l">Planned (${(d.ready_planned_wos || []).length} ready to release)</div></div>
+    <div class="stat"><div class="n">${w.released + w.in_progress}</div><div class="l">Released / Running (${w.in_progress} running)</div></div>
+    <div class="stat"><div class="n ${(d.blocked_wos || []).length ? 'neg' : ''}">${(d.blocked_wos || []).length}</div><div class="l">Material-blocked WOs</div></div>
+    <div class="stat"><div class="n ${d.overdue ? 'neg' : ''}">${d.overdue}</div><div class="l">Overdue WOs</div></div>
+    <div class="stat"><div class="n ${d.low_stock.length ? 'neg' : ''}">${d.low_stock.length}</div><div class="l">Low-stock SKUs</div></div>
+    <div class="stat"><div class="n">${(d.open_pos || []).length}</div><div class="l">Open purchase orders</div></div>
+  </div>
+  ${(d.blocked_wos || []).length ? `<div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Material shortages blocking WOs</h2><a href="#/po">Order materials →</a></div>
+    <div class="tablewrap"><table><tr><th>WO #</th><th>Product</th><th>Status</th><th>Shortages</th><th></th></tr>
+      ${d.blocked_wos.map((b) => `<tr><td><b>${esc(b.number)}</b></td><td>${esc(b.sku)}</td><td>${badge(b.status)}</td><td class="neg">${b.shortages.map((s) => `${esc(s.sku)}: -${num(s.short)} ${esc(s.uom)}`).join(', ')}</td><td><a href="#/wo/${b.id}">Open →</a></td></tr>`).join('')}</table></div></div>` : ''}
+  <div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Active &amp; planned work orders</h2><a href="#/wo">All work orders →</a></div>
+    ${(d.active_work_orders || []).length ? `<div class="tablewrap"><table><tr><th>WO #</th><th>Product</th><th class="right">Qty</th><th>Due</th><th>Status</th><th></th></tr>
+      ${d.active_work_orders.map((x) => `<tr><td><a href="#/wo/${x.id}"><b>${esc(x.number)}</b></a></td><td>${esc(x.sku)} – ${esc(x.item_name)}</td><td class="right">${num(x.qty)} ${esc(x.uom)}</td>
+        <td class="${x.is_overdue ? 'neg' : ''}">${esc(x.due_date || '—')}</td>
+        <td>${badge(x.status)}${blockedIds.has(x.id) ? ' <span class="badge b-on_hold">Short</span>' : ''}</td>
+        <td style="white-space:nowrap">${x.status === 'planned' && !blockedIds.has(x.id) ? `<button type="button" class="sec" data-rel="${x.id}" style="padding:4px 10px;font-size:12px">Release</button> ` : ''}<a href="#/wo/${x.id}">Open →</a></td></tr>`).join('')}</table></div>`
+      : '<p class="muted">No planned or active work orders.</p>'}</div>
+  ${lowStockCardHtml(d.low_stock, '#/po')}
+  <div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Open purchase orders</h2><a href="#/po">All POs →</a></div>
+    ${(d.open_pos || []).length ? `<div class="tablewrap"><table><tr><th>PO #</th><th>Supplier</th><th>Status</th><th>Expected</th><th class="right">Lines</th><th></th></tr>
+      ${d.open_pos.map((p) => `<tr><td><b>${esc(p.number)}</b></td><td>${esc(p.supplier_name)}</td><td>${badge(p.status)}</td><td>${esc(p.expected_date || '—')}</td><td class="right">${p.line_count}</td><td><a href="#/po/${p.id}">Open →</a></td></tr>`).join('')}</table></div>`
+      : '<p class="muted">No open purchase orders.</p>'}</div>`;
+  wireSetupChecklist(el, () => viewDashboard(el));
+  el.querySelectorAll('[data-rel]').forEach((b) => (b.onclick = act(async () => {
+    await post(`/work-orders/${b.dataset.rel}/release`, {});
+    viewDashboard(el);
+  }, 'Work order released')));
+}
+
+async function viewAdminDashboard(el, d) {
+  const w = d.work_orders;
+  const ts = d.team_summary || { total: 0, active: 0, reset_requests: 0 };
+  el.innerHTML = `<div class="top"><h1>Dashboard</h1><span class="badge">Workspace Admin</span></div>
+  ${setupChecklistHtml(d.setup)}
+  ${guideBanner('dashboard')}
+  ${ts.reset_requests ? `<div class="guide"><div><b>Password reset requests:</b> ${ts.reset_requests} team member(s) requested a password reset.</div><a href="#/team"><button type="button" class="sec" style="font-size:12px">Open Team</button></a></div>` : ''}
+  <div class="grid">
+    <div class="stat"><div class="n">${w.released + w.in_progress}</div><div class="l">Active work orders (${w.in_progress} running · ${w.planned} planned)</div></div>
+    <div class="stat"><div class="n ${(d.blocked_wos || []).length || d.overdue ? 'neg' : ''}">${(d.blocked_wos || []).length} / ${d.overdue}</div><div class="l">Blocked / Overdue WOs</div></div>
+    <div class="stat"><div class="n">${num(d.output_30d.produced)}</div><div class="l">Units produced (30d)${d.output_30d.scrap_rate != null ? ` · ${d.output_30d.scrap_rate}% scrap` : ''}</div></div>
+    <div class="stat"><div class="n">${(d.open_pos || []).length} / ${(d.draft_shipments || []).length}</div><div class="l">Open POs / Draft shipments</div></div>
+    <div class="stat"><div class="n ${d.held_lots.length || d.ncrs.open ? 'neg' : ''}">${d.held_lots.length} / ${d.ncrs.open}</div><div class="l">Held lots / Open NCRs</div></div>
+    <div class="stat"><div class="n">${ts.active} / ${ts.total}</div><div class="l">Active team members</div></div>
+  </div>
+  ${heldLotsCardHtml(d.held_lots)}
+  ${openNcrsCardHtml(d.open_ncrs || [])}
+  ${lowStockCardHtml(d.low_stock, '#/po')}
+  <div class="card" style="margin-top:16px"><div class="top"><h2 style="margin:0">Recent audit activity</h2><a href="#/audit">Full audit log →</a></div>
+    ${(d.recent_audit || []).length ? `<div class="tablewrap"><table><tr><th>When</th><th>User</th><th>Entity</th><th>Action</th></tr>
+      ${d.recent_audit.map((a) => `<tr><td>${dt(a.created_at)}</td><td>${esc(a.user_name)}</td><td>${esc(a.entity)} #${a.entity_id ?? ''}</td><td>${esc(a.action)}</td></tr>`).join('')}</table></div>`
+      : '<p class="muted">No audit activity yet.</p>'}</div>`;
+  wireSetupChecklist(el, () => viewDashboard(el));
+}
+
 async function viewDashboard(el) {
   if (isOwner()) return viewOwnerDashboard(el);
   const d = await get('/dashboard');
-  const w = d.work_orders;
-  el.innerHTML = `<h1>Dashboard</h1>
-  ${setupChecklistHtml(d.setup)}
-  ${guideBanner('dashboard')}
-  <div class="grid">
-    <div class="stat"><div class="n">${w.released + w.in_progress}</div><div class="l">Active work orders (${w.in_progress} running)</div></div>
-    <div class="stat"><div class="n">${w.planned}</div><div class="l">Planned</div></div>
-    <div class="stat"><div class="n ${d.overdue ? 'neg' : ''}">${d.overdue}</div><div class="l">Overdue</div></div>
-    <div class="stat"><div class="n">${num(d.output_30d.produced)}</div><div class="l">Units produced (30d)${d.output_30d.scrap_rate != null ? ` · ${d.output_30d.scrap_rate}% scrap` : ''}</div></div>
-    <div class="stat"><div class="n">${d.inspections_30d.pass_rate == null ? '–' : d.inspections_30d.pass_rate + '%'}</div><div class="l">Inspection pass rate (30d)</div></div>
-    <div class="stat"><div class="n ${d.ncrs.open ? 'neg' : ''}">${d.ncrs.open}</div><div class="l">Open NCRs</div></div>
-    <div class="stat"><div class="n ${d.held_lots.length ? 'neg' : ''}">${d.held_lots.length}</div><div class="l">Lots on quality hold</div></div>
-  </div>
-  ${d.held_lots.length ? `<div class="card" style="margin-top:16px"><h2>Lots on quality hold</h2><div class="tablewrap"><table><tr><th>SKU</th><th>Lot</th><th class="right">Quantity held</th><th>Reason</th><th></th></tr>
-    ${d.held_lots.map((l) => `<tr><td>${esc(l.sku)}</td><td>${esc(l.lot)}</td><td class="right neg">${num(l.balance)} ${esc(l.uom)}</td><td>${esc(l.hold_reason)}</td><td><a href="#/quality">Review →</a></td></tr>`).join('')}</table></div></div>` : ''}
-  <div class="card" style="margin-top:16px"><h2>Low stock (at or below reorder point)</h2>
-  ${d.low_stock.length ? `<div class="tablewrap"><table><tr><th>SKU</th><th>Name</th><th class="right">On hand</th><th class="right">Reorder point</th></tr>
-    ${d.low_stock.map((i) => `<tr><td>${esc(i.sku)}</td><td>${esc(i.name)}</td><td class="right neg">${num(i.on_hand)} ${esc(i.uom)}</td><td class="right">${num(i.reorder_point)}</td></tr>`).join('')}</table></div>`
-    : '<p class="muted">Nothing is low right now.</p>'}</div>`;
-  wireSetupChecklist(el, () => viewDashboard(el));
+  const r = state.user && state.user.role;
+  if (r === 'operator') return viewOperatorDashboard(el, d);
+  if (r === 'quality') return viewQualityDashboard(el, d);
+  if (r === 'planner') return viewPlannerDashboard(el, d);
+  return viewAdminDashboard(el, d);
 }
 
 // ---------- items ----------
@@ -648,7 +800,7 @@ async function viewQuality(el) {
   const [items, wos, insp, ncrs, lots] = await Promise.all([get('/items'), get('/work-orders'), get('/inspections'), get('/ncrs'), get('/lots')]);
   const itemOpts = '<option value="">—</option>' + items.map((i) => `<option value="${i.id}">${esc(i.sku)} – ${esc(i.name)}</option>`).join('');
   const woOpts = '<option value="">—</option>' + wos.map((w) => `<option value="${w.id}">${esc(w.number)} (${esc(w.sku)})</option>`).join('');
-  el.innerHTML = `<h1>Quality</h1>
+  el.innerHTML = `<div class="top"><h1>Quality</h1><div class="row"><button type="button" class="sec" id="exp-insp" style="font-size:12.5px">Export Inspections CSV</button><button type="button" class="sec" id="exp-ncr" style="font-size:12.5px">Export NCRs CSV</button></div></div>
   ${guideBanner('quality')}
   ${can('quality', 'operator') ? `<div class="card"><h2>Record inspection</h2><form id="fi" class="inline">
     <label>Type<select name="type"><option value="incoming">Incoming</option><option value="in_process">In-process</option><option value="final">Final</option></select></label>
@@ -674,6 +826,8 @@ async function viewQuality(el) {
   ${insp.map((i) => `<tr><td>${dt(i.created_at)}</td><td>${esc(i.type)}</td><td>${esc(i.wo_number || i.sku || '')}</td><td>${esc(i.lot)}</td><td>${badge(i.result)}</td><td>${esc([i.measurements, i.notes].filter(Boolean).join(' · '))}</td><td>${esc(i.inspector)}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No inspections yet.</td></tr>'}
   </table></div></div>`;
   const fi = $('#fi');
+  $('#exp-insp').onclick = act(() => exportCsv('inspections'));
+  $('#exp-ncr').onclick = act(() => exportCsv('ncrs'));
   if (fi) {
     let autoLot = '';
     const woSel = $('[name=wo_id]', fi), itemSel = $('[name=item_id]', fi), lotIn = $('[name=lot]', fi);

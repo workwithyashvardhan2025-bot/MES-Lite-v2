@@ -671,6 +671,24 @@ const app = require('./server');
     delete process.env.ALLOW_PUBLIC_SIGNUP;
   }
 
+  // Role-enriched dashboard data (Owner/Admin include team_summary & recent_audit; Operator/Planner/Quality omit admin-only fields)
+  const opDash = await ok('GET', '/dashboard', op);
+  assert.ok(Array.isArray(opDash.active_work_orders));
+  assert.ok(Array.isArray(opDash.blocked_wos));
+  assert.ok(Array.isArray(opDash.draft_shipments));
+  assert.ok(Array.isArray(opDash.open_pos));
+  assert.ok(Array.isArray(opDash.open_ncrs));
+  assert.ok(Array.isArray(opDash.pending_lots));
+  assert.strictEqual(typeof opDash.pending_lots_count, 'number');
+  assert.strictEqual(opDash.team_summary, undefined);
+  assert.strictEqual(opDash.recent_audit, undefined);
+
+  const adaLatest = (await ok('POST', '/auth/login', null, { email: 'ada@acme.test', password: 'newpassword1' })).token;
+  const admDash = await ok('GET', '/dashboard', adaLatest);
+  assert.ok(admDash.team_summary && admDash.team_summary.total >= 3);
+  assert.ok(Array.isArray(admDash.recent_audit) && admDash.recent_audit.length > 0);
+  await fails('GET', '/insights', adaLatest, null, 403);
+
   console.log('ALL TESTS PASSED');
   server.close(); process.exit(0);
 })().catch((e) => { console.error('TEST FAILED:', e.stack); process.exit(1); });

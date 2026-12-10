@@ -1606,6 +1606,38 @@ app.post('/api/shipments/:id/ship', auth, role('planner', 'operator'), wrap((req
   return { ok: true, status: 'shipped', shipped: out.shipped };
 }));
 
+function analyzeOpenWorkOrders(orgId) {
+  const openWOs = db.prepare(`
+    SELECT w.id, w.number, w.item_id, w.qty, w.produced_qty, w.scrap_qty, w.status, w.due_date, w.lot,
+      i.sku, i.name AS item_name, i.uom,
+      CASE WHEN w.due_date IS NOT NULL AND w.due_date < date('now') THEN 1 ELSE 0 END AS is_overdue
+    FROM work_orders w JOIN items i ON i.id=w.item_id
+    WHERE w.org_id=? AND w.status IN ('planned','released','in_progress')
+    ORDER BY CASE w.status WHEN 'in_progress' THEN 0 WHEN 'released' THEN 1 ELSE 2 END, COALESCE(w.due_date, '9999-12-31'), w.id
+  `).all(orgId);
+  const blockedWOs = [], readyPlannedWOs = [], shortageTotals = new Map();
+  const woDetails = [];
+  for (const wo of openWOs) {
+    const rem = Math.max(0, Number(wo.qty) - Number(wo.produced_qty) - Number(wo.scrap_qty));
+    const shorts = rem > 0 ? explodeBom(orgId, { id: wo.item_id }, rem).rollup.filter((r) => r.short > 0) : [];
+    if (shorts.length) {
+      blockedWOs.push({ id: wo.id, number: wo.number, sku: wo.sku, status: wo.status, rem_qty: rem, shortages: shorts });
+      for (const s of shorts) {
+        if (!shortageTotals.has(s.sku)) shortageTotals.set(s.sku, { component_id: s.component_id, sku: s.sku, name: s.name, uom: s.uom, total_short: 0, available: s.available, held: s.held });
+        shortageTotals.get(s.sku).total_short += s.short;
+      }
+    } else if (wo.status === 'planned' && rem > 0) {
+      readyPlannedWOs.push({ id: wo.id, number: wo.number, sku: wo.sku });
+    }
+    woDetails.push({
+      id: wo.id, number: wo.number, item_id: wo.item_id, sku: wo.sku, item_name: wo.item_name, uom: wo.uom,
+      qty: wo.qty, produced_qty: wo.produced_qty, scrap_qty: wo.scrap_qty, status: wo.status,
+      due_date: wo.due_date, lot: wo.lot, is_overdue: Boolean(wo.is_overdue), is_blocked: shorts.length > 0, shortages: shorts,
+    });
+  }
+  return { openWOs, woDetails, blockedWOs, readyPlannedWOs, shortageTotals };
+}
+
 // ----- dashboard -----
 app.get('/api/dashboard', auth, wrap((req) => {
   const o = req.user.org_id;
@@ -1623,6 +1655,27 @@ app.get('/api/dashboard', auth, wrap((req) => {
       SELECT q.item_id, i.sku, i.name, i.uom, q.lot, q.hold_reason,
       COALESCE((SELECT SUM(m.qty) FROM stock_movements m WHERE m.org_id=q.org_id AND m.item_id=q.item_id AND m.lot IS q.lot),0) AS balance
       FROM lot_quality q JOIN items i ON i.id=q.item_id WHERE q.org_id=? AND q.status='on_hold') WHERE balance > 0 ORDER BY item_id, lot`).all(o);
+  const pending_lots_all = db.prepare(`SELECT * FROM (
+      SELECT m.item_id, i.sku, i.name, i.uom, m.lot, SUM(m.qty) AS balance, COALESCE(q.status,'pending_inspection') AS quality_status
+      FROM stock_movements m JOIN items i ON i.id=m.item_id
+      LEFT JOIN lot_quality q ON q.org_id=m.org_id AND q.item_id=m.item_id AND q.lot IS m.lot
+      WHERE m.org_id=? AND m.lot IS NOT NULL
+      GROUP BY m.item_id, m.lot HAVING SUM(m.qty) > 1e-9
+    ) WHERE quality_status='pending_inspection' ORDER BY sku, lot`).all(o);
+  const { woDetails, blockedWOs, readyPlannedWOs } = analyzeOpenWorkOrders(o);
+  const draft_shipments = db.prepare(`SELECT s.id, s.number, c.name AS customer_name, s.created_at,
+      (SELECT COUNT(*) FROM shipment_lines sl WHERE sl.shipment_id=s.id) AS line_count
+      FROM shipments s JOIN customers c ON c.id=s.customer_id
+      WHERE s.org_id=? AND s.status='draft' ORDER BY s.id DESC LIMIT 12`).all(o);
+  const open_pos = db.prepare(`SELECT p.id, p.number, s.name AS supplier_name, p.status, p.expected_date,
+      (SELECT COUNT(*) FROM po_lines pl WHERE pl.po_id=p.id) AS line_count
+      FROM purchase_orders p JOIN suppliers s ON s.id=p.supplier_id
+      WHERE p.org_id=? AND p.status IN ('draft','ordered','partial')
+      ORDER BY CASE p.status WHEN 'partial' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, COALESCE(p.expected_date,'9999-12-31'), p.id DESC LIMIT 12`).all(o);
+  const open_ncrs = db.prepare(`SELECT n.id, n.number, n.title, n.severity, i.sku, w.number AS wo_number, n.created_at
+      FROM ncrs n LEFT JOIN items i ON i.id=n.item_id LEFT JOIN work_orders w ON w.id=n.wo_id
+      WHERE n.org_id=? AND n.status='open'
+      ORDER BY CASE n.severity WHEN 'critical' THEN 0 WHEN 'major' THEN 1 ELSE 2 END, n.id DESC LIMIT 15`).all(o);
   const setup = {
     items: db.prepare('SELECT COUNT(*) AS n FROM items WHERE org_id=?').get(o).n,
     boms: db.prepare('SELECT COUNT(*) AS n FROM bom_lines WHERE org_id=?').get(o).n,
@@ -1631,14 +1684,32 @@ app.get('/api/dashboard', auth, wrap((req) => {
     inspections: db.prepare('SELECT COUNT(*) AS n FROM inspections WHERE org_id=?').get(o).n,
     shipments: db.prepare('SELECT COUNT(*) AS n FROM shipments WHERE org_id=?').get(o).n,
   };
+  const extraAdmin = ['owner', 'admin'].includes(req.user.role) ? {
+    team_summary: {
+      total: db.prepare('SELECT COUNT(*) AS n FROM users WHERE org_id=?').get(o).n,
+      active: db.prepare('SELECT COUNT(*) AS n FROM users WHERE org_id=? AND active=1').get(o).n,
+      reset_requests: db.prepare('SELECT COUNT(DISTINCT pr.user_id) AS n FROM password_resets pr JOIN users u ON u.id=pr.user_id WHERE u.org_id=? AND pr.used_at IS NULL AND pr.expires_at > ?').get(o, Date.now()).n,
+    },
+    recent_audit: db.prepare(`SELECT a.created_at, u.name AS user_name, a.entity, a.entity_id, a.action
+      FROM audit_log a LEFT JOIN users u ON u.id=a.user_id WHERE a.org_id=? ORDER BY a.id DESC LIMIT 8`).all(o),
+  } : {};
   return {
     held_lots,
+    pending_lots: pending_lots_all.slice(0, 12),
+    pending_lots_count: pending_lots_all.length,
     work_orders: Object.fromEntries(['planned', 'released', 'in_progress', 'completed', 'cancelled'].map(s => [s, (wos.find(r => r.status === s) || { n: 0 }).n])),
+    active_work_orders: woDetails.slice(0, 25),
+    blocked_wos: blockedWOs,
+    ready_planned_wos: readyPlannedWOs,
+    draft_shipments,
+    open_pos,
+    open_ncrs,
     overdue, low_stock: low,
     inspections_30d: { pass, fail, pass_rate: pass + fail ? Math.round(100 * pass / (pass + fail)) : null },
     ncrs: { open: (ncrs.find(r => r.status === 'open') || { n: 0 }).n, closed: (ncrs.find(r => r.status === 'closed') || { n: 0 }).n },
     output_30d: { ...out30, scrap_rate: out30.produced + out30.scrap ? Math.round(1000 * out30.scrap / (out30.produced + out30.scrap)) / 10 : null },
     setup,
+    ...extraAdmin,
   };
 }));
 
@@ -1791,10 +1862,7 @@ function getOwnerAnalytics(orgId) {
     FROM work_orders w JOIN items i ON i.id=w.item_id
     WHERE w.org_id=? AND w.status IN ('planned','released','in_progress') AND w.due_date IS NOT NULL AND w.due_date < date('now')
     ORDER BY w.due_date`).all(orgId);
-  const openWOs = db.prepare(`SELECT w.id, w.number, w.item_id, w.qty, w.produced_qty, w.scrap_qty, w.status, w.due_date,
-    i.sku, i.name AS item_name, i.uom
-    FROM work_orders w JOIN items i ON i.id=w.item_id
-    WHERE w.org_id=? AND w.status IN ('planned','released','in_progress') ORDER BY w.id`).all(orgId);
+  const { openWOs, blockedWOs, readyPlannedWOs, shortageTotals } = analyzeOpenWorkOrders(orgId);
   const prodBySku = db.prepare(`SELECT i.sku, i.name, i.uom, COUNT(w.id) AS wo_count,
     COALESCE(SUM(w.produced_qty),0) AS produced, COALESCE(SUM(w.scrap_qty),0) AS scrap
     FROM work_orders w JOIN items i ON i.id=w.item_id
@@ -1879,23 +1947,6 @@ function getOwnerAnalytics(orgId) {
     else x.fail_count++;
   }
   const inspBySku = [...inspMap.values()].sort((a, b) => b.fail_count - a.fail_count || b.total - a.total);
-
-  const blockedWOs = [], readyPlannedWOs = [], shortageTotals = new Map();
-  for (const wo of openWOs) {
-    const rem = Math.max(0, Number(wo.qty) - Number(wo.produced_qty) - Number(wo.scrap_qty));
-    if (rem <= 0) continue;
-    const exp = explodeBom(orgId, { id: wo.item_id }, rem);
-    const shorts = exp.rollup.filter((r) => r.short > 0);
-    if (shorts.length) {
-      blockedWOs.push({ id: wo.id, number: wo.number, sku: wo.sku, status: wo.status, rem_qty: rem, shortages: shorts });
-      for (const s of shorts) {
-        if (!shortageTotals.has(s.sku)) shortageTotals.set(s.sku, { component_id: s.component_id, sku: s.sku, name: s.name, uom: s.uom, total_short: 0, available: s.available, held: s.held });
-        shortageTotals.get(s.sku).total_short += s.short;
-      }
-    } else if (wo.status === 'planned') {
-      readyPlannedWOs.push({ id: wo.id, number: wo.number, sku: wo.sku });
-    }
-  }
 
   const totalProd = prodBySku.reduce((s, r) => s + Number(r.produced), 0);
   const totalScrap = prodBySku.reduce((s, r) => s + Number(r.scrap), 0);
