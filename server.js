@@ -212,6 +212,29 @@ if (!usersSql.includes("'owner'") || !userCols.has('lang')) {
 }
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL');
 
+function ensureColumns(table, defs) {
+  const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+  for (const [col, ddl] of defs) {
+    if (!existing.has(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  }
+}
+ensureColumns('orgs', [['gstin', 'gstin TEXT'], ['address', 'address TEXT'], ['phone', 'phone TEXT']]);
+ensureColumns('items', [['unit_price', 'unit_price REAL NOT NULL DEFAULT 0']]);
+ensureColumns('customers', [['gstin', 'gstin TEXT']]);
+ensureColumns('shipments', [
+  ['invoice_number', 'invoice_number TEXT'],
+  ['invoice_date', 'invoice_date TEXT'],
+  ['payment_terms', 'payment_terms TEXT'],
+  ['shipping_charge', 'shipping_charge REAL NOT NULL DEFAULT 0'],
+  ['tax_label', "tax_label TEXT NOT NULL DEFAULT 'GST'"],
+]);
+ensureColumns('shipment_lines', [
+  ['unit_price', 'unit_price REAL NOT NULL DEFAULT 0'],
+  ['discount_pct', 'discount_pct REAL NOT NULL DEFAULT 0'],
+  ['tax_rate', 'tax_rate REAL NOT NULL DEFAULT 0'],
+]);
+db.exec("UPDATE shipments SET invoice_number='INV-' || printf('%05d', seq) WHERE invoice_number IS NULL");
+
 // ---------- helpers ----------
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = (msg) => new HttpError(400, msg);
@@ -226,6 +249,18 @@ const wrap = (fn) => (req, res, next) => {
   } catch (e) { next(e); }
 };
 const posNum = (v, name) => { const n = Number(v); if (!Number.isFinite(n) || n <= 0) throw bad(`${name} must be a positive number`); return n; };
+const nonNegNum = (v, name, def = 0) => {
+  if (v === undefined || v === null || v === '') return def;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) throw bad(`${name} must be 0 or more`);
+  return n;
+};
+const pctNum = (v, name, def = 0) => {
+  const n = nonNegNum(v, name, def);
+  if (n > 100) throw bad(`${name} must be between 0 and 100`);
+  return n;
+};
+const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 const str = (v, name, req = true) => { v = (v ?? '').toString().trim(); if (req && !v) throw bad(`${name} is required`); return v || null; };
 const paginate = (req, def = 200, max = 500) => ({
   limit: Math.min(max, Math.max(1, Number(req.query.limit) || def)),
@@ -641,9 +676,20 @@ app.post('/api/auth/google/complete', wrap((req) => {
 }));
 
 app.get('/api/me', auth, wrap((req) => {
-  const org = db.prepare('SELECT name FROM orgs WHERE id=?').get(req.user.org_id);
+  const org = db.prepare('SELECT id, name, gstin, address, phone FROM orgs WHERE id=?').get(req.user.org_id);
   const { token_version, ...user } = req.user;
-  return { user, org: org.name };
+  return { user, org: org.name, org_billing: org };
+}));
+
+app.put('/api/org/billing', auth, role(), wrap((req) => {
+  const cur = db.prepare('SELECT id, name, gstin, address, phone FROM orgs WHERE id=?').get(req.user.org_id);
+  const name = req.body.name === undefined ? cur.name : str(req.body.name, 'Company name');
+  const gstin = req.body.gstin === undefined ? cur.gstin : str(req.body.gstin, 'Tax ID / GSTIN', false);
+  const address = req.body.address === undefined ? cur.address : str(req.body.address, 'Address', false);
+  const phone = req.body.phone === undefined ? cur.phone : str(req.body.phone, 'Phone', false);
+  db.prepare('UPDATE orgs SET name=?, gstin=?, address=?, phone=? WHERE id=?').run(name, gstin, address, phone, cur.id);
+  audit(req, 'org', cur.id, 'update_billing', { name, gstin });
+  return { ok: true, org_billing: { id: cur.id, name, gstin, address, phone } };
 }));
 
 app.put('/api/auth/language', auth, wrap((req) => {
@@ -742,14 +788,15 @@ app.get('/api/items', auth, wrap((req) => {
 const itemFields = (b) => {
   const type = b.type || 'raw'; if (!['raw', 'wip', 'finished'].includes(type)) throw bad('Invalid item type');
   const rp = Number(b.reorder_point ?? 0); if (!Number.isFinite(rp) || rp < 0) throw bad('Reorder point must be 0 or more');
-  return { sku: str(b.sku, 'SKU'), name: str(b.name, 'Name'), uom: str(b.uom || 'pcs', 'UoM'), type, reorder_point: rp };
+  const unitPrice = nonNegNum(b.unit_price, 'Unit price', 0);
+  return { sku: str(b.sku, 'SKU'), name: str(b.name, 'Name'), uom: str(b.uom || 'pcs', 'UoM'), type, reorder_point: rp, unit_price: unitPrice };
 };
 
 app.post('/api/items', auth, role('planner'), wrap((req) => {
   const f = itemFields(req.body);
   if (db.prepare('SELECT 1 FROM items WHERE org_id=? AND sku=?').get(req.user.org_id, f.sku)) throw bad('SKU already exists');
-  const id = db.prepare('INSERT INTO items (org_id,sku,name,uom,type,reorder_point) VALUES (?,?,?,?,?,?)')
-    .run(req.user.org_id, f.sku, f.name, f.uom, f.type, f.reorder_point).lastInsertRowid;
+  const id = db.prepare('INSERT INTO items (org_id,sku,name,uom,type,reorder_point,unit_price) VALUES (?,?,?,?,?,?,?)')
+    .run(req.user.org_id, f.sku, f.name, f.uom, f.type, f.reorder_point, f.unit_price).lastInsertRowid;
   audit(req, 'item', id, 'create', f);
   return { id };
 }));
@@ -760,8 +807,8 @@ app.put('/api/items/:id', auth, role('planner'), wrap((req) => {
   const dup = db.prepare('SELECT 1 FROM items WHERE org_id=? AND sku=? AND id<>?').get(req.user.org_id, f.sku, it.id);
   if (dup) throw bad('SKU already exists');
   const active = req.body.active === undefined ? it.active : (req.body.active ? 1 : 0);
-  db.prepare('UPDATE items SET sku=?,name=?,uom=?,type=?,reorder_point=?,active=? WHERE id=?')
-    .run(f.sku, f.name, f.uom, f.type, f.reorder_point, active, it.id);
+  db.prepare('UPDATE items SET sku=?,name=?,uom=?,type=?,reorder_point=?,unit_price=?,active=? WHERE id=?')
+    .run(f.sku, f.name, f.uom, f.type, f.reorder_point, f.unit_price, active, it.id);
   audit(req, 'item', it.id, 'update', { ...f, active });
   return { ok: true };
 }));
@@ -1474,9 +1521,10 @@ app.get('/api/customers', auth, wrap((req) => {
 app.post('/api/customers', auth, role('planner'), wrap((req) => {
   const name = str(req.body.name, 'Customer name');
   if (db.prepare('SELECT 1 FROM customers WHERE org_id=? AND name=?').get(req.user.org_id, name)) throw bad('Customer already exists');
-  const id = db.prepare('INSERT INTO customers (org_id,name,code,email,phone,address,notes) VALUES (?,?,?,?,?,?,?)')
+  const id = db.prepare('INSERT INTO customers (org_id,name,code,email,phone,address,gstin,notes) VALUES (?,?,?,?,?,?,?,?)')
     .run(req.user.org_id, name, str(req.body.code, 'Code', false), str(req.body.email, 'Email', false),
-      str(req.body.phone, 'Phone', false), str(req.body.address, 'Address', false), str(req.body.notes, 'Notes', false)).lastInsertRowid;
+      str(req.body.phone, 'Phone', false), str(req.body.address, 'Address', false),
+      str(req.body.gstin, 'GSTIN / Tax ID', false), str(req.body.notes, 'Notes', false)).lastInsertRowid;
   audit(req, 'customer', id, 'create', { name });
   return { id };
 }));
@@ -1486,11 +1534,12 @@ app.put('/api/customers/:id', auth, role('planner'), wrap((req) => {
   const name = req.body.name === undefined ? c.name : str(req.body.name, 'Customer name');
   if (db.prepare('SELECT 1 FROM customers WHERE org_id=? AND name=? AND id<>?').get(req.user.org_id, name, c.id)) throw bad('Customer already exists');
   const active = req.body.active === undefined ? c.active : (req.body.active ? 1 : 0);
-  db.prepare('UPDATE customers SET name=?,code=?,email=?,phone=?,address=?,notes=?,active=? WHERE id=?')
+  db.prepare('UPDATE customers SET name=?,code=?,email=?,phone=?,address=?,gstin=?,notes=?,active=? WHERE id=?')
     .run(name, req.body.code === undefined ? c.code : str(req.body.code, 'Code', false),
       req.body.email === undefined ? c.email : str(req.body.email, 'Email', false),
       req.body.phone === undefined ? c.phone : str(req.body.phone, 'Phone', false),
       req.body.address === undefined ? c.address : str(req.body.address, 'Address', false),
+      req.body.gstin === undefined ? c.gstin : str(req.body.gstin, 'GSTIN / Tax ID', false),
       req.body.notes === undefined ? c.notes : str(req.body.notes, 'Notes', false), active, c.id);
   audit(req, 'customer', c.id, 'update', { name, active });
   return { ok: true };
@@ -1502,19 +1551,83 @@ function cleanShipLines(orgId, rawLines) {
   return lines.map((l) => {
     const it = getItem(orgId, Number(l.item_id));
     if (!it.active) throw bad(`Item ${it.sku} is inactive`);
-    return { item_id: it.id, sku: it.sku, qty: posNum(l.qty, 'Quantity'), lot: str(l.lot, 'Lot', false) };
+    const unitPrice = nonNegNum(l.unit_price, 'Unit price', Number(it.unit_price || 0));
+    const discountPct = pctNum(l.discount_pct, 'Discount %', 0);
+    const taxRate = pctNum(l.tax_rate, 'Tax %', 0);
+    return {
+      item_id: it.id, sku: it.sku, qty: posNum(l.qty, 'Quantity'), lot: str(l.lot, 'Lot', false),
+      unit_price: unitPrice, discount_pct: discountPct, tax_rate: taxRate,
+    };
   });
+}
+
+function computeShipmentBill(sh, lines, movements = []) {
+  const lotsByItem = new Map();
+  for (const m of movements) {
+    if (!lotsByItem.has(m.item_id)) lotsByItem.set(m.item_id, []);
+    lotsByItem.get(m.item_id).push(`${m.lot || '(no lot)'} (${m.qty})`);
+  }
+  let subtotal = 0, discountTotal = 0, taxableTotal = 0, taxTotal = 0;
+  const billedLines = lines.map((l) => {
+    const qty = Number(l.qty || 0);
+    const unitPrice = Number(l.unit_price || 0);
+    const discountPct = Number(l.discount_pct || 0);
+    const taxRate = Number(l.tax_rate || 0);
+    const gross = round2(qty * unitPrice);
+    const discountAmount = round2(gross * (discountPct / 100));
+    const taxableAmount = round2(gross - discountAmount);
+    const taxAmount = round2(taxableAmount * (taxRate / 100));
+    const lineTotal = round2(taxableAmount + taxAmount);
+    subtotal = round2(subtotal + gross);
+    discountTotal = round2(discountTotal + discountAmount);
+    taxableTotal = round2(taxableTotal + taxableAmount);
+    taxTotal = round2(taxTotal + taxAmount);
+    const dispatchedLots = l.lot ? [l.lot] : (lotsByItem.get(l.item_id) || []);
+    return {
+      ...l,
+      unit_price: unitPrice,
+      discount_pct: discountPct,
+      tax_rate: taxRate,
+      gross_amount: gross,
+      discount_amount: discountAmount,
+      taxable_amount: taxableAmount,
+      tax_amount: taxAmount,
+      line_total: lineTotal,
+      dispatched_lots: dispatchedLots,
+    };
+  });
+  const shippingCharge = round2(Number(sh.shipping_charge || 0));
+  const grandTotal = round2(taxableTotal + taxTotal + shippingCharge);
+  return {
+    lines: billedLines,
+    bill: {
+      invoice_number: sh.invoice_number || ('INV-' + String(sh.seq).padStart(5, '0')),
+      invoice_date: sh.invoice_date || sh.ship_date || (sh.created_at ? sh.created_at.slice(0, 10) : new Date().toISOString().slice(0, 10)),
+      payment_terms: sh.payment_terms || '',
+      tax_label: sh.tax_label || 'GST',
+      subtotal,
+      discount_total: discountTotal,
+      taxable_total: taxableTotal,
+      tax_total: taxTotal,
+      shipping_charge: shippingCharge,
+      grand_total: grandTotal,
+    },
+  };
 }
 
 app.get('/api/shipments', auth, wrap((req) => {
   const params = [req.user.org_id]; let where = 's.org_id=?';
   if (req.query.status) { where += ' AND s.status=?'; params.push(req.query.status); }
   const q = likeParam(req.query.q);
-  if (q) { where += " AND (s.number LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\' OR COALESCE(s.tracking,'') LIKE ? ESCAPE '\\')"; params.push(q, q, q); }
+  if (q) { where += " AND (s.number LIKE ? ESCAPE '\\' OR COALESCE(s.invoice_number,'') LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\' OR COALESCE(s.tracking,'') LIKE ? ESCAPE '\\')"; params.push(q, q, q, q); }
   const { limit, offset } = paginate(req, 200, 500);
   params.push(limit, offset);
   return db.prepare(`SELECT s.*, c.name AS customer_name,
-    (SELECT COUNT(*) FROM shipment_lines l WHERE l.shipment_id=s.id) AS line_count
+    (SELECT COUNT(*) FROM shipment_lines l WHERE l.shipment_id=s.id) AS line_count,
+    ROUND(COALESCE(s.shipping_charge,0) + COALESCE((
+      SELECT SUM((l.qty * l.unit_price * (1 - COALESCE(l.discount_pct,0)/100.0)) * (1 + COALESCE(l.tax_rate,0)/100.0))
+      FROM shipment_lines l WHERE l.shipment_id=s.id
+    ),0), 2) AS grand_total
     FROM shipments s JOIN customers c ON c.id=s.customer_id
     WHERE ${where} ORDER BY s.id DESC LIMIT ? OFFSET ?`).all(...params);
 }));
@@ -1524,29 +1637,41 @@ app.post('/api/shipments', auth, role('planner'), wrap((req) => {
   if (!cust.active) throw bad('Customer is inactive');
   const shipDate = str(req.body.ship_date, 'Ship date', false);
   if (shipDate && !/^\d{4}-\d{2}-\d{2}$/.test(shipDate)) throw bad('Ship date must be YYYY-MM-DD');
+  const invoiceDate = str(req.body.invoice_date, 'Invoice date', false);
+  if (invoiceDate && !/^\d{4}-\d{2}-\d{2}$/.test(invoiceDate)) throw bad('Invoice date must be YYYY-MM-DD');
+  const shippingCharge = nonNegNum(req.body.shipping_charge, 'Shipping charge', 0);
+  const paymentTerms = str(req.body.payment_terms, 'Payment terms', false);
+  const taxLabel = str(req.body.tax_label, 'Tax label', false) || 'GST';
   const clean = cleanShipLines(req.user.org_id, req.body.lines);
   const out = db.transaction(() => {
     const seq = nextSeq('shipments', req.user.org_id);
     const number = 'SHP-' + String(seq).padStart(5, '0');
-    const id = db.prepare('INSERT INTO shipments (org_id,seq,number,customer_id,ship_date,tracking,notes,created_by) VALUES (?,?,?,?,?,?,?,?)')
-      .run(req.user.org_id, seq, number, cust.id, shipDate, str(req.body.tracking, 'Tracking', false), str(req.body.notes, 'Notes', false), req.user.id).lastInsertRowid;
-    const ins = db.prepare('INSERT INTO shipment_lines (org_id,shipment_id,item_id,qty,lot) VALUES (?,?,?,?,?)');
-    for (const l of clean) ins.run(req.user.org_id, id, l.item_id, l.qty, l.lot);
-    return { id, number };
+    const invoiceNumber = str(req.body.invoice_number, 'Invoice number', false) || ('INV-' + String(seq).padStart(5, '0'));
+    const id = db.prepare(`INSERT INTO shipments
+      (org_id,seq,number,customer_id,ship_date,tracking,notes,invoice_number,invoice_date,payment_terms,shipping_charge,tax_label,created_by)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(req.user.org_id, seq, number, cust.id, shipDate, str(req.body.tracking, 'Tracking', false),
+        str(req.body.notes, 'Notes', false), invoiceNumber, invoiceDate || shipDate || new Date().toISOString().slice(0, 10),
+        paymentTerms, shippingCharge, taxLabel, req.user.id).lastInsertRowid;
+    const ins = db.prepare('INSERT INTO shipment_lines (org_id,shipment_id,item_id,qty,lot,unit_price,discount_pct,tax_rate) VALUES (?,?,?,?,?,?,?,?)');
+    for (const l of clean) ins.run(req.user.org_id, id, l.item_id, l.qty, l.lot, l.unit_price, l.discount_pct, l.tax_rate);
+    return { id, number, invoice_number: invoiceNumber };
   })();
-  audit(req, 'shipment', out.id, 'create', { number: out.number, customer: cust.name, lines: clean.length });
+  audit(req, 'shipment', out.id, 'create', { number: out.number, invoice_number: out.invoice_number, customer: cust.name, lines: clean.length });
   return out;
 }));
 
 app.get('/api/shipments/:id', auth, wrap((req) => {
   const sh = getShipment(req.user.org_id, Number(req.params.id));
+  const org = db.prepare('SELECT id, name, gstin, address, phone FROM orgs WHERE id=?').get(req.user.org_id);
   const customer = getCustomer(req.user.org_id, sh.customer_id);
-  const lines = db.prepare(`SELECT l.*, i.sku, i.name, i.uom FROM shipment_lines l JOIN items i ON i.id=l.item_id
+  const rawLines = db.prepare(`SELECT l.*, i.sku, i.name, i.uom FROM shipment_lines l JOIN items i ON i.id=l.item_id
     WHERE l.org_id=? AND l.shipment_id=? ORDER BY l.id`).all(req.user.org_id, sh.id);
   const movements = db.prepare(`SELECT m.item_id, i.sku, m.lot, -m.qty AS qty, m.created_at, u.name AS user_name FROM stock_movements m
     JOIN items i ON i.id=m.item_id LEFT JOIN users u ON u.id=m.user_id
     WHERE m.org_id=? AND m.shipment_id=? ORDER BY m.id`).all(req.user.org_id, sh.id);
-  return { ...sh, customer, lines, movements };
+  const { lines, bill } = computeShipmentBill(sh, rawLines, movements);
+  return { ...sh, org, customer, lines, movements, bill };
 }));
 
 app.put('/api/shipments/:id', auth, role('planner'), wrap((req) => {
@@ -1561,12 +1686,43 @@ app.put('/api/shipments/:id', auth, role('planner'), wrap((req) => {
     db.prepare('UPDATE shipments SET ship_date=?, tracking=?, notes=? WHERE id=?').run(shipDate, tracking, notes, sh.id);
     if (clean) {
       db.prepare('DELETE FROM shipment_lines WHERE org_id=? AND shipment_id=?').run(req.user.org_id, sh.id);
-      const ins = db.prepare('INSERT INTO shipment_lines (org_id,shipment_id,item_id,qty,lot) VALUES (?,?,?,?,?)');
-      for (const l of clean) ins.run(req.user.org_id, sh.id, l.item_id, l.qty, l.lot);
+      const ins = db.prepare('INSERT INTO shipment_lines (org_id,shipment_id,item_id,qty,lot,unit_price,discount_pct,tax_rate) VALUES (?,?,?,?,?,?,?,?)');
+      for (const l of clean) ins.run(req.user.org_id, sh.id, l.item_id, l.qty, l.lot, l.unit_price, l.discount_pct, l.tax_rate);
     }
   })();
   audit(req, 'shipment', sh.id, 'update', { ship_date: shipDate, tracking });
   return { ok: true };
+}));
+
+app.put('/api/shipments/:id/invoice', auth, role('planner'), wrap((req) => {
+  const sh = getShipment(req.user.org_id, Number(req.params.id));
+  if (sh.status === 'cancelled') throw bad('Cannot update billing details on a cancelled shipment');
+  const invoiceNumber = req.body.invoice_number === undefined ? (sh.invoice_number || ('INV-' + String(sh.seq).padStart(5, '0'))) : str(req.body.invoice_number, 'Invoice number');
+  const invoiceDate = req.body.invoice_date === undefined ? sh.invoice_date : str(req.body.invoice_date, 'Invoice date', false);
+  if (invoiceDate && !/^\d{4}-\d{2}-\d{2}$/.test(invoiceDate)) throw bad('Invoice date must be YYYY-MM-DD');
+  const paymentTerms = req.body.payment_terms === undefined ? sh.payment_terms : str(req.body.payment_terms, 'Payment terms', false);
+  const shippingCharge = req.body.shipping_charge === undefined ? Number(sh.shipping_charge || 0) : nonNegNum(req.body.shipping_charge, 'Shipping charge', 0);
+  const taxLabel = req.body.tax_label === undefined ? (sh.tax_label || 'GST') : (str(req.body.tax_label, 'Tax label', false) || 'GST');
+  const notes = req.body.notes === undefined ? sh.notes : str(req.body.notes, 'Notes', false);
+  const lineUpdates = Array.isArray(req.body.lines) ? req.body.lines : null;
+
+  db.transaction(() => {
+    db.prepare('UPDATE shipments SET invoice_number=?, invoice_date=?, payment_terms=?, shipping_charge=?, tax_label=?, notes=? WHERE id=?')
+      .run(invoiceNumber, invoiceDate, paymentTerms, shippingCharge, taxLabel, notes, sh.id);
+    if (lineUpdates) {
+      const upd = db.prepare('UPDATE shipment_lines SET unit_price=?, discount_pct=?, tax_rate=? WHERE id=? AND shipment_id=? AND org_id=?');
+      for (const l of lineUpdates) {
+        upd.run(
+          nonNegNum(l.unit_price, 'Unit price', 0),
+          pctNum(l.discount_pct, 'Discount %', 0),
+          pctNum(l.tax_rate, 'Tax %', 0),
+          Number(l.id), sh.id, req.user.org_id
+        );
+      }
+    }
+  })();
+  audit(req, 'shipment', sh.id, 'update_invoice', { invoice_number: invoiceNumber, shipping_charge: shippingCharge });
+  return { ok: true, invoice_number: invoiceNumber };
 }));
 
 app.post('/api/shipments/:id/cancel', auth, role('planner'), wrap((req) => {
@@ -1719,11 +1875,11 @@ app.post('/api/org/seed-demo', auth, role('planner'), wrap((req) => {
     throw bad('Sample factory can only be loaded into an empty workspace');
   }
   db.transaction(() => {
-    const insItem = db.prepare('INSERT INTO items (org_id,sku,name,uom,type,reorder_point) VALUES (?,?,?,?,?,?)');
-    const alu = insItem.run(o, 'ALU-BAR', 'Aluminum Extrusion Bar', 'kg', 'raw', 25).lastInsertRowid;
-    const led = insItem.run(o, 'LED-DRV', 'LED Driver Module 12W', 'pcs', 'raw', 15).lastInsertRowid;
-    const hsg = insItem.run(o, 'LAMP-HSG', 'Machined Lamp Housing', 'pcs', 'wip', 0).lastInsertRowid;
-    const lamp = insItem.run(o, 'DESK-LAMP', 'LED Desk Lamp Pro', 'pcs', 'finished', 10).lastInsertRowid;
+    const insItem = db.prepare('INSERT INTO items (org_id,sku,name,uom,type,reorder_point,unit_price) VALUES (?,?,?,?,?,?,?)');
+    const alu = insItem.run(o, 'ALU-BAR', 'Aluminum Extrusion Bar', 'kg', 'raw', 25, 320).lastInsertRowid;
+    const led = insItem.run(o, 'LED-DRV', 'LED Driver Module 12W', 'pcs', 'raw', 15, 450).lastInsertRowid;
+    const hsg = insItem.run(o, 'LAMP-HSG', 'Machined Lamp Housing', 'pcs', 'wip', 0, 780).lastInsertRowid;
+    const lamp = insItem.run(o, 'DESK-LAMP', 'LED Desk Lamp Pro', 'pcs', 'finished', 10, 1450).lastInsertRowid;
 
     const insBom = db.prepare('INSERT INTO bom_lines (org_id,parent_id,component_id,qty) VALUES (?,?,?,?)');
     insBom.run(o, hsg, alu, 1.5);
@@ -1761,13 +1917,14 @@ app.post('/api/org/seed-demo', auth, role('planner'), wrap((req) => {
     db.prepare("INSERT INTO lot_quality (org_id,item_id,lot,status,updated_by) VALUES (?,?,?,'released',?)")
       .run(o, lamp, 'LAMP-26-01', req.user.id);
 
-    const custId = db.prepare('INSERT INTO customers (org_id,name,code,email) VALUES (?,?,?,?)')
-      .run(o, 'Metro Lighting Retail', 'CUST-01', 'receiving@metrolighting.example').lastInsertRowid;
+    const custId = db.prepare('INSERT INTO customers (org_id,name,code,email,phone,address,gstin) VALUES (?,?,?,?,?,?,?)')
+      .run(o, 'Metro Lighting Retail', 'CUST-01', 'receiving@metrolighting.example', '+91-22-4019-8800', 'Plot 14, MIDC Industrial Estate, Andheri East, Mumbai 400093', '27AABCM1234F1Z5').lastInsertRowid;
     const shSeq = nextSeq('shipments', o), shNum = 'SHP-' + String(shSeq).padStart(5, '0');
-    const shId = db.prepare("INSERT INTO shipments (org_id,seq,number,customer_id,status,ship_date,notes,created_by) VALUES (?,?,?,?,'draft',date('now','+2 days'),'Ready to dispatch',?)")
-      .run(o, shSeq, shNum, custId, req.user.id).lastInsertRowid;
-    db.prepare('INSERT INTO shipment_lines (org_id,shipment_id,item_id,qty,lot) VALUES (?,?,?,?,?)')
-      .run(o, shId, lamp, 5, 'LAMP-26-01');
+    const invNum = 'INV-' + String(shSeq).padStart(5, '0');
+    const shId = db.prepare("INSERT INTO shipments (org_id,seq,number,customer_id,status,ship_date,notes,invoice_number,invoice_date,payment_terms,shipping_charge,tax_label,created_by) VALUES (?,?,?,?,'draft',date('now','+2 days'),'Ready to dispatch',?,date('now'),'Net 15',250,'GST',?)")
+      .run(o, shSeq, shNum, custId, invNum, req.user.id).lastInsertRowid;
+    db.prepare('INSERT INTO shipment_lines (org_id,shipment_id,item_id,qty,lot,unit_price,discount_pct,tax_rate) VALUES (?,?,?,?,?,?,?,?)')
+      .run(o, shId, lamp, 5, 'LAMP-26-01', 1450, 0, 18);
   })();
   audit(req, 'org', o, 'seed_demo', { preset: 'led_desk_lamp' });
   return { ok: true, summary: 'Sample LED Desk Lamp factory loaded' };

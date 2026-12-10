@@ -689,6 +689,62 @@ const app = require('./server');
   assert.ok(Array.isArray(admDash.recent_audit) && admDash.recent_audit.length > 0);
   await fails('GET', '/insights', adaLatest, null, 403);
 
+  // Detailed Customer Bill / Tax Invoice workflow
+  await fails('PUT', '/org/billing', op, { gstin: 'NOPE' }, 403);
+  const orgBill = await ok('PUT', '/org/billing', A, { gstin: '27AAAAA0000A1Z5', address: 'Plot 7, Chakan MIDC, Pune', phone: '+91-20-5555-1234' });
+  assert.strictEqual(orgBill.org_billing.gstin, '27AAAAA0000A1Z5');
+  const meBill = await ok('GET', '/me', A);
+  assert.strictEqual(meBill.org_billing.address, 'Plot 7, Chakan MIDC, Pune');
+
+  const billedItem1 = (await ok('POST', '/items', A, { sku: 'PUMP-X1', name: 'Hydraulic Pump X1', uom: 'pcs', type: 'finished', unit_price: 500 })).id;
+  const billedItem2 = (await ok('POST', '/items', A, { sku: 'SEAL-KIT', name: 'Seal Kit', uom: 'pcs', type: 'raw', unit_price: 150 })).id;
+  await ok('POST', '/stock/movements', A, { item_id: billedItem1, type: 'receipt', qty: 10, lot: 'PX-101' });
+  await ok('POST', '/stock/movements', A, { item_id: billedItem2, type: 'receipt', qty: 10, lot: 'SK-202' });
+  const billCust = (await ok('POST', '/customers', A, { name: 'Bharat Engineering', gstin: '27BBBBB1111B1Z2', address: '12 Industrial Estate, Nashik', phone: '+91-253-2222' })).id;
+
+  const billedShip = await ok('POST', '/shipments', A, {
+    customer_id: billCust,
+    payment_terms: 'Net 15',
+    shipping_charge: 50,
+    tax_label: 'GST',
+    lines: [
+      { item_id: billedItem1, qty: 2, lot: 'PX-101', discount_pct: 10, tax_rate: 18 }, // inherits unit_price 500 -> gross 1000, disc 100, taxable 900, tax 162, total 1062
+      { item_id: billedItem2, qty: 3, unit_price: 200, discount_pct: 0, tax_rate: 5 },  // gross 600, disc 0, taxable 600, tax 30, total 630
+    ],
+  });
+  assert.ok(billedShip.invoice_number.startsWith('INV-'));
+  const shBillDraft = await ok('GET', `/shipments/${billedShip.id}`, A);
+  assert.strictEqual(shBillDraft.org.gstin, '27AAAAA0000A1Z5');
+  assert.strictEqual(shBillDraft.customer.gstin, '27BBBBB1111B1Z2');
+  assert.strictEqual(shBillDraft.bill.subtotal, 1600);
+  assert.strictEqual(shBillDraft.bill.discount_total, 100);
+  assert.strictEqual(shBillDraft.bill.taxable_total, 1500);
+  assert.strictEqual(shBillDraft.bill.tax_total, 192);
+  assert.strictEqual(shBillDraft.bill.shipping_charge, 50);
+  assert.strictEqual(shBillDraft.bill.grand_total, 1742);
+
+  await ok('POST', `/shipments/${billedShip.id}/ship`, op, {});
+  // Can still finalize invoice pricing / freight after dispatch without altering stock
+  await ok('PUT', `/shipments/${billedShip.id}/invoice`, A, {
+    invoice_number: 'INV-CUSTOM-09',
+    payment_terms: 'Due on receipt',
+    shipping_charge: 100,
+    lines: [{ id: shBillDraft.lines[0].id, unit_price: 500, discount_pct: 0, tax_rate: 18 }],
+  });
+  const shBillAfter = await ok('GET', `/shipments/${billedShip.id}`, A);
+  assert.strictEqual(shBillAfter.bill.invoice_number, 'INV-CUSTOM-09');
+  assert.strictEqual(shBillAfter.bill.grand_total, 1180 + 630 + 100); // 1910
+  assert.ok(shBillAfter.lines[1].dispatched_lots.some((x) => x.includes('SK-202')));
+
+  const listShips = await ok('GET', '/shipments?q=INV-CUSTOM-09', A);
+  assert.strictEqual(listShips.length, 1);
+  assert.strictEqual(listShips[0].grand_total, 1910);
+
+  // Cancelled shipment cannot have invoice edited
+  const cancelShip = await ok('POST', '/shipments', A, { customer_id: billCust, lines: [{ item_id: billedItem1, qty: 1 }] });
+  await ok('POST', `/shipments/${cancelShip.id}/cancel`, A, {});
+  await fails('PUT', `/shipments/${cancelShip.id}/invoice`, A, { shipping_charge: 20 }, 400);
+
   console.log('ALL TESTS PASSED');
   server.close(); process.exit(0);
 })().catch((e) => { console.error('TEST FAILED:', e.stack); process.exit(1); });

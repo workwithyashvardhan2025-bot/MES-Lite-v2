@@ -191,7 +191,7 @@ async function render() {
   if (!state.token) return viewAuth();
   if (!state.user) {
     try {
-      const me = await get('/me'); state.user = me.user; state.org = me.org;
+      const me = await get('/me'); state.user = me.user; state.org = me.org; state.orgBilling = me.org_billing;
       if (me.user && me.user.lang && !localStorage.getItem('lang')) setLang(me.user.lang);
     } catch { return viewAuth(); }
   }
@@ -256,7 +256,7 @@ async function viewAuth(mode = 'login', extra = {}) {
   const finishLogin = async (r) => {
     state.token = r.token; state.user = r.user; localStorage.setItem('token', r.token);
     if (r.user && r.user.lang) setLang(r.user.lang);
-    const me = await get('/me'); state.org = me.org;
+    const me = await get('/me'); state.org = me.org; state.orgBilling = me.org_billing;
     location.hash = '#/dashboard'; render();
   };
 
@@ -575,6 +575,8 @@ async function viewDashboard(el) {
 }
 
 // ---------- items ----------
+const inr = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 async function viewItems(el, _, __, pg = { q: '', page: 0 }) {
   const { rows: items, hasMore } = await fetchPage('/items', { q: pg.q }, pg.page);
   el.innerHTML = `<h1>Items</h1>
@@ -584,13 +586,15 @@ async function viewItems(el, _, __, pg = { q: '', page: 0 }) {
     <label>SKU (unique code)<input name="sku" placeholder="e.g. STEEL-10MM" required></label><label>Name<input name="name" placeholder="e.g. Steel Rod 10mm" required></label>
     <label>UoM (unit)<input name="uom" value="pcs" placeholder="pcs / kg / m" required style="min-width:75px;width:95px"></label>
     <label>Type<select name="type"><option value="raw">Raw material</option><option value="wip">WIP</option><option value="finished">Finished good</option></select></label>
+    <label>Unit price (₹)<input name="unit_price" type="number" min="0" step="any" value="0" style="min-width:90px;width:110px"></label>
     <label>Reorder alert qty<input name="reorder_point" type="number" min="0" step="any" value="0" style="min-width:90px;width:110px"></label>
     <button>Add</button></form></div>` : ''}
-  <div class="card">${pagerHtml(pg.q, pg.page, hasMore, 'Search SKU or name…')}<div class="tablewrap"><table><tr><th>SKU</th><th>Name</th><th>Type</th><th class="right">On hand</th><th class="right">Reorder pt</th><th></th></tr>
+  <div class="card">${pagerHtml(pg.q, pg.page, hasMore, 'Search SKU or name…')}<div class="tablewrap"><table><tr><th>SKU</th><th>Name</th><th>Type</th><th class="right">Unit price</th><th class="right">On hand</th><th class="right">Reorder pt</th><th></th></tr>
   ${items.map((i) => `<tr><td>${esc(i.sku)}</td><td>${esc(i.name)}${i.active ? '' : ' <span class="muted">(inactive)</span>'}</td><td>${esc(i.type)}</td>
+    <td class="right">${i.unit_price > 0 ? inr(i.unit_price) : '<span class="muted">—</span>'}</td>
     <td class="right ${i.reorder_point > 0 && i.on_hand <= i.reorder_point ? 'neg' : ''}">${num(i.on_hand)} ${esc(i.uom)}</td><td class="right">${num(i.reorder_point)}</td>
     <td class="right">${i.type !== 'raw' || can('planner') ? `<button class="sec" data-bom="${i.id}">BOM</button>` : ''}
-      ${can('planner') ? `<button class="sec" data-edit="${i.id}">Edit</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No items found.</td></tr>'}
+      ${can('planner') ? `<button class="sec" data-edit="${i.id}">Edit</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No items found.</td></tr>'}
   </table></div></div><div id="edit"></div><div id="bom"></div>`;
   wirePager(el, pg, () => viewItems(el, null, null, pg));
   const f = $('#f');
@@ -606,6 +610,7 @@ function showEdit(id, items, el) {
     <label>SKU<input name="sku" value="${esc(i.sku)}" required></label><label>Name<input name="name" value="${esc(i.name)}" required></label>
     <label>UoM<input name="uom" value="${esc(i.uom)}" required style="min-width:70px;width:80px"></label>
     <label>Type<select name="type">${[['raw', 'Raw material'], ['wip', 'WIP'], ['finished', 'Finished good']].map(([v, t]) => `<option value="${v}" ${v === i.type ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label>Unit price (₹)<input name="unit_price" type="number" min="0" step="any" value="${i.unit_price || 0}" style="min-width:90px;width:110px"></label>
     <label>Reorder point<input name="reorder_point" type="number" min="0" step="any" value="${i.reorder_point}" style="min-width:90px;width:110px"></label>
     <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="active" ${i.active ? 'checked' : ''} style="min-width:0"> Active</label>
     <button>Save</button><button type="button" class="sec" id="ecancel">Cancel</button></form>
@@ -1164,74 +1169,227 @@ async function viewShipments(el, arg, _, pg = { q: '', status: '', page: 0 }) {
     get('/customers?limit=500'), get('/items?limit=1000'), fetchPage('/shipments', { q: pg.q, status: pg.status }, pg.page),
   ]);
   const activeCusts = customers.filter((c) => c.active), activeItems = items.filter((i) => i.active);
+  const priceMap = Object.fromEntries(activeItems.map((i) => [String(i.id), Number(i.unit_price || 0)]));
   const stOpts = ['', 'draft', 'shipped', 'cancelled'].map((s) => `<option value="${s}" ${s === pg.status ? 'selected' : ''}>${s || 'All statuses'}</option>`).join('');
-  el.innerHTML = `<h1>Shipments</h1>
+  el.innerHTML = `<h1>Shipments &amp; Billing</h1>
   ${guideBanner('ship')}
-  ${can('planner') ? `<div class="card"><h2>New shipment</h2><form id="fsh">
+  ${can('planner') ? `<div class="card"><h2>New shipment &amp; bill</h2><form id="fsh">
     <div class="row">
       <label>Customer<select name="customer_id" required>${activeCusts.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
       <label>Ship date<input name="ship_date" type="date"></label>
       <label>Tracking<input name="tracking"></label>
+      <label>Payment terms<input name="payment_terms" placeholder="e.g. Net 15 / Due on receipt"></label>
+      <label>Shipping charge (₹)<input name="shipping_charge" type="number" min="0" step="any" value="0" style="width:110px;min-width:90px"></label>
+      <label>Tax label<input name="tax_label" value="GST" style="width:85px;min-width:70px"></label>
       <label>Notes<input name="notes"></label>
     </div>
     <div id="shlines" style="margin-top:10px"></div>
-    <div class="row" style="margin-top:8px"><button type="button" class="sec" id="addshl">+ Add line</button><button ${activeCusts.length && activeItems.length ? '' : 'disabled'}>Create shipment</button></div>
+    <div class="row" style="margin-top:8px"><button type="button" class="sec" id="addshl">+ Add line</button><button ${activeCusts.length && activeItems.length ? '' : 'disabled'}>Create shipment &amp; bill</button></div>
     ${activeCusts.length ? '' : '<p class="muted">Add a customer below first.</p>'}</form></div>` : ''}
-  <div class="card"><h2>Shipments</h2>${pagerHtml(pg.q, pg.page, hasMore, 'Search SHP#, customer or tracking…', `<select name="status">${stOpts}</select>`)}
-    <div class="tablewrap"><table><tr><th>Number</th><th>Customer</th><th>Status</th><th>Ship date</th><th>Tracking</th><th class="right">Lines</th></tr>
-    ${ships.map((s) => `<tr class="click" data-id="${s.id}"><td><b>${esc(s.number)}</b></td><td>${esc(s.customer_name)}</td><td>${badge(s.status)}</td><td>${esc(s.ship_date)}</td><td>${esc(s.tracking)}</td><td class="right">${s.line_count}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No shipments found.</td></tr>'}
+  <div class="card"><h2>Shipments</h2>${pagerHtml(pg.q, pg.page, hasMore, 'Search SHP#, INV#, customer or tracking…', `<select name="status">${stOpts}</select>`)}
+    <div class="tablewrap"><table><tr><th>Shipment #</th><th>Invoice #</th><th>Customer</th><th>Status</th><th>Ship date</th><th>Tracking</th><th class="right">Bill total</th></tr>
+    ${ships.map((s) => `<tr class="click" data-id="${s.id}"><td><b>${esc(s.number)}</b></td><td><code>${esc(s.invoice_number || '')}</code></td><td>${esc(s.customer_name)}</td><td>${badge(s.status)}</td><td>${esc(s.ship_date)}</td><td>${esc(s.tracking)}</td><td class="right">${s.grand_total > 0 ? inr(s.grand_total) : '<span class="muted">—</span>'}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No shipments found.</td></tr>'}
     </table></div></div>
   <div class="card"><h2>Customers</h2>
     ${can('planner') ? `<form id="fcust" class="inline" style="margin-bottom:12px">
-      <label>Name<input name="name" required></label><label>Code<input name="code" style="width:100px;min-width:80px"></label>
+      <label>Name<input name="name" required></label><label>Code<input name="code" style="width:90px;min-width:75px"></label>
+      <label>GSTIN / Tax ID<input name="gstin" placeholder="Optional" style="width:140px;min-width:110px"></label>
       <label>Email<input name="email" type="email"></label><label>Phone<input name="phone"></label>
-      <label>Address<input name="address"></label><button>Add customer</button></form>` : ''}
-    <div class="tablewrap"><table><tr><th>Name</th><th>Code</th><th>Email</th><th>Phone</th><th>Status</th><th></th></tr>
-    ${customers.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.code)}</td><td>${esc(c.email)}</td><td>${esc(c.phone)}</td>
+      <label>Address<input name="address" style="min-width:200px"></label><button>Add customer</button></form>` : ''}
+    <div class="tablewrap"><table><tr><th>Name</th><th>Code</th><th>GSTIN / Tax ID</th><th>Contact</th><th>Address</th><th>Status</th><th></th></tr>
+    ${customers.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.code)}</td><td>${esc(c.gstin)}</td>
+      <td>${esc([c.email, c.phone].filter(Boolean).join(' · '))}</td><td class="muted">${esc(c.address)}</td>
       <td>${c.active ? 'Active' : '<span class="muted">Inactive</span>'}</td>
-      <td>${can('planner') ? `<button class="sec" data-ctog="${c.id}" data-act="${c.active ? 0 : 1}">${c.active ? 'Disable' : 'Enable'}</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No customers yet.</td></tr>'}
-    </table></div></div>`;
+      <td style="white-space:nowrap">${can('planner') ? `<button class="sec" data-cedit="${c.id}" style="margin-right:6px">Edit</button><button class="sec" data-ctog="${c.id}" data-act="${c.active ? 0 : 1}">${c.active ? 'Disable' : 'Enable'}</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No customers yet.</td></tr>'}
+    </table></div><div id="ceditbox"></div></div>`;
   wirePager(el, pg, () => viewShipments(el, null, null, pg));
   el.querySelectorAll('tr.click').forEach((r) => (r.onclick = () => (location.hash = '#/ship/' + r.dataset.id)));
   const shl = $('#shlines');
   if (shl) {
+    const firstPrice = activeItems.length ? priceMap[String(activeItems[0].id)] || 0 : 0;
     const lineHtml = () => `<div class="row" style="margin-bottom:6px">
       <label>Item<select name="i">${activeItems.map((i) => `<option value="${i.id}">${esc(i.sku)} – ${esc(i.name)}</option>`).join('')}</select></label>
-      <label>Qty<input name="q" type="number" min="0.000001" step="any" value="1" required style="width:100px;min-width:80px"></label>
-      <label>Lot (blank = FIFO)<input name="l" style="width:140px;min-width:90px"></label>
+      <label>Qty<input name="q" type="number" min="0.000001" step="any" value="1" required style="width:85px;min-width:70px"></label>
+      <label>Unit price (₹)<input name="up" type="number" min="0" step="any" value="${firstPrice}" style="width:105px;min-width:85px"></label>
+      <label>Disc %<input name="dp" type="number" min="0" max="100" step="any" value="0" style="width:75px;min-width:65px"></label>
+      <label>Tax %<input name="tx" type="number" min="0" max="100" step="any" value="18" style="width:75px;min-width:65px"></label>
+      <label>Lot (blank = FIFO)<input name="l" style="width:120px;min-width:85px"></label>
       <button type="button" class="danger" data-rm>Remove</button></div>`;
-    const wireRm = () => shl.querySelectorAll('[data-rm]').forEach((b) => (b.onclick = () => b.parentElement.remove()));
-    if (activeItems.length) { shl.innerHTML = lineHtml(); wireRm(); }
-    $('#addshl').onclick = () => { if (!activeItems.length) return toast('Add items first', true); shl.insertAdjacentHTML('beforeend', lineHtml()); wireRm(); };
+    const wireLineRow = (row) => {
+      const sel = $('[name=i]', row), up = $('[name=up]', row);
+      sel.onchange = () => { up.value = priceMap[sel.value] ?? 0; };
+      $('[data-rm]', row).onclick = () => row.remove();
+    };
+    if (activeItems.length) { shl.innerHTML = lineHtml(); wireLineRow(shl.lastElementChild); }
+    $('#addshl').onclick = () => {
+      if (!activeItems.length) return toast('Add items first', true);
+      shl.insertAdjacentHTML('beforeend', lineHtml());
+      wireLineRow(shl.lastElementChild);
+    };
     $('#fsh').onsubmit = act(async (e) => {
       const d = formData(e.target);
-      const lines = [...shl.children].map((r) => ({ item_id: Number($('[name=i]', r).value), qty: Number($('[name=q]', r).value), lot: $('[name=l]', r).value.trim() || null }));
-      const r = await post('/shipments', { customer_id: Number(d.customer_id), ship_date: d.ship_date, tracking: d.tracking, notes: d.notes, lines });
+      const lines = [...shl.children].map((r) => ({
+        item_id: Number($('[name=i]', r).value),
+        qty: Number($('[name=q]', r).value),
+        unit_price: Number($('[name=up]', r).value || 0),
+        discount_pct: Number($('[name=dp]', r).value || 0),
+        tax_rate: Number($('[name=tx]', r).value || 0),
+        lot: $('[name=l]', r).value.trim() || null,
+      }));
+      const r = await post('/shipments', {
+        customer_id: Number(d.customer_id), ship_date: d.ship_date, tracking: d.tracking, notes: d.notes,
+        payment_terms: d.payment_terms, shipping_charge: Number(d.shipping_charge || 0), tax_label: d.tax_label, lines,
+      });
       toast(r.number + ' created'); location.hash = '#/ship/' + r.id;
     });
   }
   const fcust = $('#fcust');
   if (fcust) fcust.onsubmit = act(async (e) => { await post('/customers', formData(e.target)); viewShipments(el, null, null, pg); }, 'Customer added');
   el.querySelectorAll('[data-ctog]').forEach((b) => (b.onclick = act(async () => { await put('/customers/' + b.dataset.ctog, { active: b.dataset.act === '1' }); viewShipments(el, null, null, pg); })));
+  el.querySelectorAll('[data-cedit]').forEach((b) => (b.onclick = () => {
+    const c = customers.find((x) => x.id === Number(b.dataset.cedit));
+    const box = $('#ceditbox', el);
+    box.innerHTML = `<div class="card" style="margin-top:12px;background:#f8fafc"><h2>Edit customer: ${esc(c.name)}</h2><form id="ceform" class="inline">
+      <label>Name<input name="name" value="${esc(c.name)}" required></label><label>Code<input name="code" value="${esc(c.code || '')}"></label>
+      <label>GSTIN / Tax ID<input name="gstin" value="${esc(c.gstin || '')}"></label><label>Email<input name="email" type="email" value="${esc(c.email || '')}"></label>
+      <label>Phone<input name="phone" value="${esc(c.phone || '')}"></label><label>Address<input name="address" value="${esc(c.address || '')}" style="min-width:220px"></label>
+      <button>Save</button><button type="button" class="sec" id="cecancel">Cancel</button></form></div>`;
+    $('#cecancel', box).onclick = () => (box.innerHTML = '');
+    $('#ceform', box).onsubmit = act(async (e) => { await put('/customers/' + c.id, formData(e.target)); viewShipments(el, null, null, pg); }, 'Customer updated');
+  }));
 }
 
 async function viewShipmentDetail(el, id) {
   const sh = await get('/shipments/' + id);
   const reload = () => viewShipmentDetail(el, id);
   const shNext = 'ship_' + sh.status;
-  el.innerHTML = `<div class="top"><h1>${esc(sh.number)} ${badge(sh.status)}</h1><a href="#/ship">← All shipments</a></div>
+  const org = sh.org || state.orgBilling || { name: state.org || '' };
+  const cust = sh.customer || {};
+  const bill = sh.bill || { invoice_number: sh.invoice_number || sh.number, invoice_date: sh.ship_date || '', payment_terms: '', tax_label: 'GST', subtotal: 0, discount_total: 0, taxable_total: 0, tax_total: 0, shipping_charge: 0, grand_total: 0 };
+  const canEditBill = sh.status !== 'cancelled' && can('planner');
+
+  el.innerHTML = `<div class="top no-print"><h1>${esc(sh.number)} ${badge(sh.status)}</h1><div class="row"><button type="button" id="printbill">Print / Save Bill PDF</button>${canEditBill ? '<button type="button" class="sec" id="editbillbtn">Edit Bill &amp; Prices</button>' : ''}<a href="#/ship"><button type="button" class="sec">← All shipments</button></a></div></div>
   ${stepperHtml(['draft', 'shipped'], sh.status)}
   ${nextHint(shNext)}
-  <div class="card"><p>Customer: <b>${esc(sh.customer.name)}</b>${sh.ship_date ? ' · Ship date ' + esc(sh.ship_date) : ''}${sh.tracking ? ' · Tracking <code>' + esc(sh.tracking) + '</code>' : ''}</p>
+  <div class="card no-print"><p>Customer: <b>${esc(cust.name)}</b> · Invoice: <code>${esc(bill.invoice_number)}</code> · Total: <b>${inr(bill.grand_total)}</b>${sh.ship_date ? ' · Ship date ' + esc(sh.ship_date) : ''}${sh.tracking ? ' · Tracking <code>' + esc(sh.tracking) + '</code>' : ''}</p>
     ${sh.notes ? `<p class="muted">${esc(sh.notes)}</p>` : ''}
     <div class="row">
       ${sh.status === 'draft' && can('planner', 'operator') ? '<button data-sa="ship">Ship &amp; deduct stock</button>' : ''}
       ${sh.status === 'draft' && can('planner') ? '<button class="danger" data-sa="cancel">Cancel</button>' : ''}
     </div></div>
-  <div class="card"><h2>Lines</h2><div class="tablewrap"><table><tr><th>Item</th><th class="right">Qty</th><th>Lot</th></tr>
-    ${sh.lines.map((l) => `<tr><td>${esc(l.sku)} – ${esc(l.name)}</td><td class="right">${num(l.qty)} ${esc(l.uom)}</td><td>${esc(l.lot) || '<span class="muted">Auto (FIFO)</span>'}</td></tr>`).join('')}</table></div></div>
-  ${sh.movements.length ? `<div class="card"><h2>Shipped lots (traceability)</h2><div class="tablewrap"><table><tr><th>When</th><th>Item</th><th class="right">Qty</th><th>Lot</th><th>By</th></tr>
+
+  ${canEditBill ? `<div id="inv-edit-box" class="card no-print" style="display:none"><h2>Edit Bill &amp; Line Pricing</h2><form id="binvf">
+    <div class="row" style="margin-bottom:10px">
+      <label>Invoice #<input name="invoice_number" value="${esc(bill.invoice_number)}" required></label>
+      <label>Invoice date<input name="invoice_date" type="date" value="${esc(bill.invoice_date || '')}"></label>
+      <label>Payment terms<input name="payment_terms" value="${esc(bill.payment_terms || '')}" placeholder="Net 15 / Advance"></label>
+      <label>Tax label<input name="tax_label" value="${esc(bill.tax_label || 'GST')}" style="width:90px;min-width:75px"></label>
+      <label>Shipping charge (₹)<input name="shipping_charge" type="number" min="0" step="any" value="${bill.shipping_charge || 0}" style="width:115px;min-width:90px"></label>
+      <label>Notes<input name="notes" value="${esc(sh.notes || '')}" style="min-width:200px"></label>
+    </div>
+    <div class="tablewrap"><table><tr><th>Item</th><th class="right">Qty</th><th>Unit price (₹)</th><th>Disc %</th><th>Tax %</th></tr>
+    ${sh.lines.map((l) => `<tr data-blid="${l.id}"><td><b>${esc(l.sku)}</b> – ${esc(l.name)}</td><td class="right">${num(l.qty)} ${esc(l.uom)}</td>
+      <td><input data-up type="number" min="0" step="any" value="${l.unit_price || 0}" style="width:105px;min-width:85px"></td>
+      <td><input data-dp type="number" min="0" max="100" step="any" value="${l.discount_pct || 0}" style="width:75px;min-width:65px"></td>
+      <td><input data-tx type="number" min="0" max="100" step="any" value="${l.tax_rate || 0}" style="width:75px;min-width:65px"></td></tr>`).join('')}
+    </table></div>
+    <div class="row" style="margin-top:12px"><button>Save bill</button><button type="button" class="sec" id="cancelbinv">Cancel</button></div>
+  </form></div>` : ''}
+
+  <div id="invwrap"><div class="inv-sheet">
+    <div class="inv-head">
+      <div>
+        <div style="font-size:11px;font-weight:700;letter-spacing:.8px;color:var(--muted);text-transform:uppercase">Tax Invoice / Detailed Bill</div>
+        <h2 style="font-size:20px;margin:2px 0 4px">${esc(org.name || state.org || '')}</h2>
+        ${org.address ? `<div class="muted" style="font-size:12.5px">${esc(org.address)}</div>` : (isAdmin() ? `<div class="muted no-print" style="font-size:12px"><a href="#/account">Add seller address &amp; GSTIN in Account →</a></div>` : '')}
+        <div class="muted" style="font-size:12.5px">${[org.gstin ? `GSTIN / Tax ID: ${org.gstin}` : '', org.phone ? `Tel: ${org.phone}` : ''].filter(Boolean).map(esc).join(' · ')}</div>
+      </div>
+      <div style="text-align:right;font-size:13px;line-height:1.6">
+        <div><b>Invoice #:</b> ${esc(bill.invoice_number)}</div>
+        <div><b>Invoice Date:</b> ${esc(bill.invoice_date || '—')}</div>
+        <div><b>Shipment #:</b> ${esc(sh.number)} (${esc(sh.status)})</div>
+        ${sh.ship_date ? `<div><b>Ship Date:</b> ${esc(sh.ship_date)}</div>` : ''}
+        ${bill.payment_terms ? `<div><b>Terms:</b> ${esc(bill.payment_terms)}</div>` : ''}
+        ${sh.tracking ? `<div><b>Tracking:</b> ${esc(sh.tracking)}</div>` : ''}
+      </div>
+    </div>
+
+    <div class="inv-parties">
+      <div class="inv-box">
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);margin-bottom:4px">Bill To (Customer)</div>
+        <div><b>${esc(cust.name)}</b>${cust.code ? ` <span class="muted">(${esc(cust.code)})</span>` : ''}</div>
+        ${cust.address ? `<div>${esc(cust.address)}</div>` : ''}
+        ${cust.gstin ? `<div>GSTIN / Tax ID: <b>${esc(cust.gstin)}</b></div>` : ''}
+        ${cust.phone || cust.email ? `<div class="muted">${esc([cust.phone, cust.email].filter(Boolean).join(' · '))}</div>` : ''}
+      </div>
+      <div class="inv-box">
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);margin-bottom:4px">Dispatch &amp; Summary</div>
+        <div><b>Line items:</b> ${sh.lines.length}</div>
+        <div><b>Tax scheme:</b> ${esc(bill.tax_label || 'GST')}</div>
+        <div><b>Amount due:</b> <b>${inr(bill.grand_total)}</b></div>
+        ${sh.notes ? `<div class="muted" style="margin-top:4px">Note: ${esc(sh.notes)}</div>` : ''}
+      </div>
+    </div>
+
+    <div class="tablewrap"><table>
+      <tr><th>#</th><th>Item &amp; Description</th><th>Lot / Batch</th><th class="right">Qty</th><th class="right">Rate</th><th class="right">Disc %</th><th class="right">Taxable</th><th class="right">${esc(bill.tax_label)}</th><th class="right">Total</th></tr>
+      ${sh.lines.map((l, idx) => `<tr>
+        <td>${idx + 1}</td>
+        <td><b>${esc(l.sku)}</b><div class="muted" style="font-size:12px">${esc(l.name)}</div></td>
+        <td>${l.dispatched_lots && l.dispatched_lots.length ? esc(l.dispatched_lots.join(', ')) : '<span class="muted">FIFO</span>'}</td>
+        <td class="right">${num(l.qty)} ${esc(l.uom)}</td>
+        <td class="right">${inr(l.unit_price)}</td>
+        <td class="right">${l.discount_pct ? num(l.discount_pct) + '%' : '—'}</td>
+        <td class="right">${inr(l.taxable_amount)}</td>
+        <td class="right">${l.tax_rate ? `${num(l.tax_rate)}%<div class="muted" style="font-size:11.5px">${inr(l.tax_amount)}</div>` : inr(0)}</td>
+        <td class="right"><b>${inr(l.line_total)}</b></td>
+      </tr>`).join('')}
+    </table></div>
+
+    <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:20px;flex-wrap:wrap;margin-top:16px">
+      <div class="muted" style="font-size:12px;max-width:340px">
+        Computer-generated commercial invoice from MES-Lite.<br>
+        Lot / batch traceability recorded at dispatch.
+      </div>
+      <div class="inv-totals">
+        <div><span>Gross Subtotal</span><span>${inr(bill.subtotal)}</span></div>
+        ${bill.discount_total > 0 ? `<div><span>Discount</span><span>-${inr(bill.discount_total)}</span></div>` : ''}
+        <div><span>Taxable Value</span><span>${inr(bill.taxable_total)}</span></div>
+        <div><span>${esc(bill.tax_label)} Total</span><span>${inr(bill.tax_total)}</span></div>
+        ${bill.shipping_charge > 0 ? `<div><span>Shipping / Freight</span><span>${inr(bill.shipping_charge)}</span></div>` : ''}
+        <div class="grand"><span>Grand Total</span><span>${inr(bill.grand_total)}</span></div>
+      </div>
+    </div>
+  </div></div>
+
+  ${sh.movements.length ? `<div class="card no-print"><h2>Shipped lots (traceability)</h2><div class="tablewrap"><table><tr><th>When</th><th>Item</th><th class="right">Qty</th><th>Lot</th><th>By</th></tr>
     ${sh.movements.map((m) => `<tr><td>${dt(m.created_at)}</td><td>${esc(m.sku)}</td><td class="right">${num(m.qty)}</td><td>${m.lot ? traceLink(m.item_id, m.lot, m.lot) : '<span class="muted">(no lot)</span>'}</td><td>${esc(m.user_name)}</td></tr>`).join('')}</table></div></div>` : ''}`;
+
+  $('#printbill').onclick = () => {
+    document.body.classList.add('printing-invoice');
+    window.print();
+    setTimeout(() => document.body.classList.remove('printing-invoice'), 500);
+  };
+  const editBtn = $('#editbillbtn');
+  if (editBtn) {
+    const box = $('#inv-edit-box');
+    editBtn.onclick = () => { box.style.display = box.style.display === 'none' ? 'block' : 'none'; };
+    $('#cancelbinv').onclick = () => { box.style.display = 'none'; };
+    $('#binvf').onsubmit = act(async (e) => {
+      const d = formData(e.target);
+      const lineUpdates = [...box.querySelectorAll('[data-blid]')].map((tr) => ({
+        id: Number(tr.dataset.blid),
+        unit_price: Number($('[data-up]', tr).value || 0),
+        discount_pct: Number($('[data-dp]', tr).value || 0),
+        tax_rate: Number($('[data-tx]', tr).value || 0),
+      }));
+      await put(`/shipments/${id}/invoice`, {
+        invoice_number: d.invoice_number, invoice_date: d.invoice_date, payment_terms: d.payment_terms,
+        tax_label: d.tax_label, shipping_charge: Number(d.shipping_charge || 0), notes: d.notes, lines: lineUpdates,
+      });
+      reload();
+    }, 'Invoice updated');
+  }
   el.querySelectorAll('[data-sa]').forEach((b) => (b.onclick = act(async () => {
     if (b.dataset.sa === 'cancel' && !confirm('Cancel this shipment?')) return;
     await post(`/shipments/${id}/${b.dataset.sa}`); reload();
@@ -1239,13 +1397,28 @@ async function viewShipmentDetail(el, id) {
 }
 
 function viewAccount(el) {
+  const ob = state.orgBilling || { name: state.org || '', gstin: '', address: '', phone: '' };
   el.innerHTML = `<h1>Account</h1>
+  ${isAdmin() ? `<div class="card" style="max-width:520px"><h2>Company Billing Profile (Seller on Invoices)</h2><form id="orgbf">
+    <label>Company name<input name="name" value="${esc(ob.name || '')}" required></label>
+    <label style="margin-top:10px">GSTIN / Tax ID<input name="gstin" value="${esc(ob.gstin || '')}" placeholder="e.g. 27ABCDE1234F1Z5"></label>
+    <label style="margin-top:10px">Phone<input name="phone" value="${esc(ob.phone || '')}" placeholder="e.g. +91-98200-00000"></label>
+    <label style="margin-top:10px">Address<input name="address" value="${esc(ob.address || '')}" placeholder="Factory / registered billing address"></label>
+    <button style="margin-top:12px">Save billing profile</button></form></div>` : ''}
   <div class="card" style="max-width:440px"><h2>Change password</h2><form id="pf">
     <label>Current password<input name="current_password" type="password" required autocomplete="current-password"></label>
     <label style="margin-top:10px">New password (min 8 chars)<input name="new_password" type="password" minlength="8" required autocomplete="new-password"></label>
     <button style="margin-top:12px">Update password</button></form></div>
   <div class="card" style="max-width:440px"><h2>Sessions</h2><p class="muted">Revoke all active sessions across devices.</p>
     <button type="button" class="danger" id="lall">Log out everywhere</button></div>`;
+  const orgbf = $('#orgbf');
+  if (orgbf) {
+    orgbf.onsubmit = act(async (e) => {
+      const r = await put('/org/billing', formData(e.target));
+      state.orgBilling = r.org_billing; state.org = r.org_billing.name;
+      render();
+    }, 'Billing profile saved');
+  }
   $('#pf').onsubmit = act(async (e) => {
     const r = await post('/auth/change-password', formData(e.target));
     if (r.token) { state.token = r.token; localStorage.setItem('token', r.token); }
