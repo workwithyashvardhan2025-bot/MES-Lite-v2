@@ -210,13 +210,14 @@ async function render() {
     <div class="content">
       <div class="topbar">
         <div class="row" style="align-items:center;min-width:0"><button type="button" class="sec" id="menubtn">☰</button><span class="org">${esc(state.org)}</span></div>
-        <div class="who"><button type="button" class="sec" id="helpbtn" style="padding:4px 10px;font-size:12px">? Guide</button>${langSelectHtml()}<a href="#/account">${esc(state.user.name)}</a>${badge(state.user.role)}<button type="button" class="sec" id="lo" style="padding:4px 10px;font-size:12px">Log out</button></div>
+        <div class="who"><button type="button" class="sec" id="voicebtn" style="padding:4px 10px;font-size:12px">🎤 Voice</button><button type="button" class="sec" id="helpbtn" style="padding:4px 10px;font-size:12px">? Guide</button>${langSelectHtml()}<a href="#/account">${esc(state.user.name)}</a>${badge(state.user.role)}<button type="button" class="sec" id="lo" style="padding:4px 10px;font-size:12px">Log out</button></div>
       </div>
       <main id="main"><p class="muted">Loading…</p></main>
     </div>
-  </div>${guideModalHtml()}${isOwner() ? copilotHtml() : ''}`;
+  </div>${guideModalHtml()}${voiceModalHtml()}${isOwner() ? copilotHtml() : ''}`;
   wireLangSelect(render);
   wireGuideModal();
+  wireVoiceModal();
   if (isOwner()) wireCopilot();
   const closeNav = () => { $('#side').classList.remove('open'); $('#sidebg').classList.remove('open'); };
   $('#menubtn').onclick = () => { const open = $('#side').classList.toggle('open'); $('#sidebg').classList.toggle('open', open); };
@@ -672,12 +673,215 @@ async function showBom(id, items, el) {
   }, 'BOM saved');
 }
 
+// ---------- AI Bill OCR & Shop-Floor Voice Assistant ----------
+const SPEECH_LOCALES = { en: 'en-IN', hi: 'hi-IN', mr: 'mr-IN', gu: 'gu-IN', ta: 'ta-IN', es: 'es-ES' };
+
+function compressBillImage(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => resolve({ image_base64: String(reader.result), mime_type: file.type || 'image/jpeg' });
+      img.onload = () => {
+        const maxDim = 1600;
+        let { width: w, height: h } = img;
+        if (w > maxDim || h > maxDim) {
+          const scale = maxDim / Math.max(w, h);
+          w = Math.round(w * scale);
+          h = Math.round(h * scale);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        resolve({ image_base64: canvas.toDataURL('image/jpeg', 0.82), mime_type: 'image/jpeg' });
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function voiceModalHtml() {
+  return `<div class="modal-bg" id="vmodal">
+    <div class="modal" style="max-width:540px">
+      <div class="top"><h2 style="margin:0" id="vtitle">Shop-Floor Voice Assistant</h2><button type="button" class="sec" id="vclose" style="padding:3px 10px">${esc(t('Close'))}</button></div>
+      <p class="muted" style="margin:6px 0 10px">Speak in English, हिन्दी, मराठी, ગુજરાતી, தமிழ், or Español — or type a shop-floor update below.</p>
+      <div class="row" style="margin-bottom:10px;align-items:center">
+        <button type="button" id="vlisten">🎤 Start Listening</button>
+        <span class="muted" id="vstatus" style="font-size:12.5px"></span>
+      </div>
+      <div id="vsamples" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
+      <label>Spoken command / transcript<textarea id="vtxt" rows="2" placeholder="e.g. Received 50 kg STEEL-BAR lot STL-09" style="width:100%"></textarea></label>
+      <div class="row" style="margin-top:10px"><button type="button" id="vparse">Parse with AI</button></div>
+      <div id="vpreview" style="margin-top:12px"></div>
+    </div>
+  </div>`;
+}
+
+let activeVoiceOpts = {};
+function openVoiceModal(opts = {}) {
+  activeVoiceOpts = opts || {};
+  const m = $('#vmodal');
+  if (!m) return;
+  $('#vtitle').textContent = activeVoiceOpts.title || 'Shop-Floor Voice Assistant';
+  $('#vtxt').value = '';
+  $('#vstatus').textContent = '';
+  $('#vpreview').innerHTML = '';
+  const samples = activeVoiceOpts.samples || [
+    'Received 25 STEEL-BAR lot STL-10',
+    'WO-00001 completed 10 good 1 scrap lot GS-10',
+    'Final inspection pass GEAR-SHAFT lot GS-10',
+  ];
+  $('#vsamples').innerHTML = samples.map((s) => `<button type="button" class="sec" data-vsamp="${esc(s)}" style="font-size:11.5px;padding:3px 8px">${esc(s)}</button>`).join('');
+  $('#vsamples').querySelectorAll('[data-vsamp]').forEach((b) => (b.onclick = () => {
+    $('#vtxt').value = b.dataset.vsamp;
+    $('#vparse').click();
+  }));
+  m.classList.add('open');
+}
+
+function wireVoiceModal() {
+  const m = $('#vmodal'), btn = $('#voicebtn');
+  if (!m) return;
+  if (btn) btn.onclick = () => openVoiceModal({ context: 'general' });
+  $('#vclose').onclick = () => m.classList.remove('open');
+  m.onclick = (e) => { if (e.target === m) m.classList.remove('open'); };
+
+  const parseVoice = async (payload) => {
+    const prev = $('#vpreview');
+    prev.innerHTML = '<p class="muted">Analyzing command with AI…</p>';
+    const r = await post('/ai/voice-parse', {
+      ...payload,
+      context: activeVoiceOpts.context || 'general',
+      wo_id: activeVoiceOpts.woId || undefined,
+      lang: getLang(),
+    });
+    const p = r.parsed || {};
+    if (p.transcript && !$('#vtxt').value.trim()) $('#vtxt').value = p.transcript;
+    const modeNote = r.mode === 'gemini' ? `Live AI (${esc(r.model)})` : 'Built-in voice parser';
+    const fields = [];
+    if (p.wo_number) fields.push(`WO: <b>${esc(p.wo_number)}</b>`);
+    if (p.sku) fields.push(`Item: <b>${esc(p.sku)}</b>`);
+    if (p.intent === 'complete_wo') fields.push(`Good: <b>${num(p.produced_qty ?? 0)}</b> · Scrap: <b>${num(p.scrap_qty ?? 0)}</b>`);
+    else if (p.qty) fields.push(`Qty: <b>${num(p.qty)}</b>`);
+    if (p.lot) fields.push(`Lot: <code>${esc(p.lot)}</code>`);
+    if (p.intent === 'stock_movement') fields.push(`Type: <b>${esc(p.movement_type)}</b>`);
+    if (p.intent === 'inspection') fields.push(`Result: <b>${esc(p.result)}</b> (${esc(p.insp_type)})${p.create_ncr ? ' · +Open NCR' : ''}`);
+
+    prev.innerHTML = `<div class="guide" style="margin-bottom:0;flex-direction:column;align-items:stretch">
+      <div><b>${esc(p.summary || p.intent)}</b> <span class="badge">${esc(p.intent)}</span></div>
+      ${fields.length ? `<div style="font-size:12.5px">${fields.join(' · ')}</div>` : ''}
+      <div class="muted" style="font-size:11.5px">${modeNote}</div>
+      <div class="row">${p.intent !== 'unknown' ? `<button type="button" id="vapply">${activeVoiceOpts.onApply ? 'Fill form' : 'Execute action'}</button>` : ''}</div>
+    </div>`;
+
+    const applyBtn = $('#vapply');
+    if (applyBtn) {
+      applyBtn.onclick = act(async () => {
+        if (activeVoiceOpts.onApply) {
+          activeVoiceOpts.onApply(p);
+          m.classList.remove('open');
+          toast('Voice data filled — review & save');
+          return;
+        }
+        if (p.intent === 'complete_wo') {
+          if (!p.wo_id) throw new Error('Specify a Work Order number (e.g. WO-00001)');
+          await post(`/work-orders/${p.wo_id}/complete`, { produced_qty: p.produced_qty ?? 0, scrap_qty: p.scrap_qty ?? 0, lot: p.lot });
+          toast(`${p.wo_number || 'WO'} completed`); location.hash = '#/wo/' + p.wo_id;
+        } else if (p.intent === 'start_wo') {
+          if (!p.wo_id) throw new Error('Specify a Work Order number');
+          await post(`/work-orders/${p.wo_id}/start`, {});
+          toast(`${p.wo_number || 'WO'} started`); location.hash = '#/wo/' + p.wo_id;
+        } else if (p.intent === 'release_wo') {
+          if (!p.wo_id) throw new Error('Specify a Work Order number');
+          await post(`/work-orders/${p.wo_id}/release`, {});
+          toast(`${p.wo_number || 'WO'} released`); location.hash = '#/wo/' + p.wo_id;
+        } else if (p.intent === 'create_wo') {
+          if (!p.item_id || !p.qty) throw new Error('Item SKU and quantity are required');
+          const res = await post('/work-orders', { item_id: p.item_id, qty: p.qty, due_date: p.due_date || null, notes: p.notes || 'Voice created' });
+          toast(`${res.number} created`); location.hash = '#/wo/' + res.id;
+        } else if (p.intent === 'stock_movement') {
+          if (!p.item_id || !p.qty) throw new Error('Item SKU and quantity are required');
+          await post('/stock/movements', { item_id: p.item_id, type: p.movement_type || 'receipt', qty: p.qty, lot: p.lot || null, note: p.notes || p.note || p.transcript });
+          toast('Stock movement recorded'); location.hash = '#/stock';
+        } else if (p.intent === 'inspection') {
+          await post('/inspections', { type: p.insp_type || 'in_process', wo_id: p.wo_id || null, item_id: p.item_id || null, lot: p.lot || null, result: p.result || 'pass', measurements: p.measurements || null, notes: p.notes || p.transcript, create_ncr: Boolean(p.create_ncr) });
+          toast('Inspection recorded'); location.hash = '#/quality';
+        }
+        m.classList.remove('open');
+        render();
+      });
+    }
+  };
+
+  $('#vparse').onclick = act(async () => {
+    const txt = $('#vtxt').value.trim();
+    if (!txt) throw new Error('Type or speak a command first');
+    await parseVoice({ transcript: txt });
+  });
+
+  let mediaRec = null, mediaStream = null;
+  $('#vlisten').onclick = async () => {
+    const st = $('#vstatus');
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SR) {
+      const rec = new SR();
+      rec.lang = SPEECH_LOCALES[getLang()] || 'en-IN';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      st.textContent = `Listening (${rec.lang})… speak now`;
+      rec.onresult = async (ev) => {
+        const spoken = ev.results?.[0]?.[0]?.transcript || '';
+        $('#vtxt').value = spoken;
+        st.textContent = 'Heard: "' + spoken + '"';
+        if (spoken) await parseVoice({ transcript: spoken }).catch((e) => toast(e.message, true));
+      };
+      rec.onerror = (ev) => { st.textContent = 'Mic error: ' + (ev.error || 'unavailable'); };
+      rec.start();
+      return;
+    }
+    if (mediaRec && mediaRec.state === 'recording') {
+      mediaRec.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+      st.textContent = 'Live microphone unsupported in this browser — type your command below.';
+      return;
+    }
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      mediaRec = new MediaRecorder(mediaStream);
+      mediaRec.ondataavailable = (ev) => { if (ev.data.size) chunks.push(ev.data); };
+      mediaRec.onstop = async () => {
+        mediaStream.getTracks().forEach((tr) => tr.stop());
+        $('#vlisten').textContent = '🎤 Start Listening';
+        st.textContent = 'Sending audio to Gemini AI…';
+        const blob = new Blob(chunks, { type: mediaRec.mimeType || 'audio/webm' });
+        const b64 = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.readAsDataURL(blob); });
+        await parseVoice({ audio_base64: b64, audio_mime: blob.type || 'audio/webm' }).catch((e) => toast(e.message, true));
+        st.textContent = '';
+      };
+      mediaRec.start();
+      $('#vlisten').textContent = '⏹ Stop & Parse';
+      st.textContent = 'Recording audio… tap Stop when done';
+    } catch (err) {
+      st.textContent = 'Microphone permission denied — type your command below.';
+    }
+  };
+}
+
 // ---------- inventory ----------
 async function viewStock(el, _, __, pg = { q: '', page: 0 }) {
   const [items, { rows: moves, hasMore }] = await Promise.all([get('/items?limit=1000'), fetchPage('/stock/movements', { q: pg.q }, pg.page)]);
   el.innerHTML = `<h1>Inventory</h1>
   ${guideBanner('stock')}
-  ${can('planner', 'operator') ? `<div class="card"><h2>Record movement</h2><form id="f" class="inline">
+  ${can('planner', 'operator') ? `<div class="card"><div class="top"><h2 style="margin:0">Record movement</h2>
+    <div class="row"><button type="button" class="sec" id="scanstock" style="font-size:12.5px">📷 Scan Delivery Bill</button><button type="button" class="sec" id="voicestock" style="font-size:12.5px">🎤 Speak Stock</button></div></div>
+    <input type="file" id="scanstockfile" accept="image/*" capture="environment" style="display:none">
+    <div id="scanstockres" style="margin-bottom:8px"></div>
+    <form id="f" class="inline">
     <label>Item<select name="item_id" required>${items.filter((i) => i.active).map((i) => `<option value="${i.id}">${esc(i.sku)} – ${esc(i.name)}</option>`).join('')}</select></label>
     <label>Type<select name="type"><option value="receipt">Receipt (+)</option><option value="issue">Issue (−)</option><option value="adjust">Adjustment (± signed)</option></select></label>
     <label>Quantity<input name="qty" type="number" step="any" placeholder="e.g. 50" required style="width:110px;min-width:90px"></label>
@@ -692,7 +896,48 @@ async function viewStock(el, _, __, pg = { q: '', page: 0 }) {
   </table></div></div>`;
   wirePager(el, pg, () => viewStock(el, null, null, pg));
   const f = $('#f');
-  if (f) f.onsubmit = act(async (e) => { await post('/stock/movements', formData(e.target)); viewStock(el, null, null, pg); }, 'Movement recorded');
+  if (f) {
+    f.onsubmit = act(async (e) => { await post('/stock/movements', formData(e.target)); viewStock(el, null, null, pg); }, 'Movement recorded');
+    const fillMovement = (data) => {
+      if (data.item_id) $('[name=item_id]', f).value = String(data.item_id);
+      if (data.movement_type) $('[name=type]', f).value = data.movement_type;
+      if (data.qty != null) $('[name=qty]', f).value = data.qty;
+      if (data.lot) $('[name=lot]', f).value = data.lot;
+      if (data.note) $('[name=note]', f).value = data.note;
+    };
+    $('#voicestock').onclick = () => openVoiceModal({
+      context: 'stock_movement',
+      title: 'Speak Stock Movement',
+      samples: ['Received 30 STEEL-BAR lot STL-09', 'Issue 5 STEEL-BAR lot STL-01'],
+      onApply: (p) => fillMovement({ item_id: p.item_id, movement_type: p.movement_type || 'receipt', qty: p.qty, lot: p.lot, note: p.notes || p.transcript }),
+    });
+    const scanIn = $('#scanstockfile');
+    $('#scanstock').onclick = () => scanIn.click();
+    scanIn.onchange = act(async () => {
+      const file = scanIn.files[0]; if (!file) return;
+      const box = $('#scanstockres');
+      box.innerHTML = '<div class="guide"><div>Reading supplier bill / challan with Gemini AI…</div></div>';
+      try {
+        const img = await compressBillImage(file);
+        const r = await post('/ai/scan-bill', img);
+        const b = r.bill || {};
+        const lines = b.lines || [];
+        const matched = lines.filter((l) => l.item_id);
+        if (matched[0]) fillMovement({ item_id: matched[0].item_id, movement_type: 'receipt', qty: matched[0].qty, lot: matched[0].lot || b.bill_number || '', note: [b.supplier_name, b.bill_number ? `Bill ${b.bill_number}` : ''].filter(Boolean).join(' · ') });
+        box.innerHTML = `<div class="guide" style="flex-direction:column;align-items:stretch">
+          <div><b>Scanned ${esc(b.supplier_name || 'Supplier Bill')}</b>${b.bill_number ? ` (#${esc(b.bill_number)})` : ''} · ${lines.length} line(s) found</div>
+          ${lines.map((l, idx) => `<div style="font-size:12.5px">${l.item_id ? `✓ <b>${esc(l.sku)}</b>` : `⚠ Unmatched: <i>${esc(l.raw_name)}</i>`} — ${num(l.qty)} ${esc(l.uom)}${l.lot ? ` · Lot ${esc(l.lot)}` : ''} ${l.item_id ? `<button type="button" class="sec" data-fillline="${idx}" style="padding:2px 8px;font-size:11.5px;margin-left:6px">Fill form</button>` : ''}</div>`).join('')}
+        </div>`;
+        box.querySelectorAll('[data-fillline]').forEach((btn) => (btn.onclick = () => {
+          const l = lines[Number(btn.dataset.fillline)];
+          fillMovement({ item_id: l.item_id, movement_type: 'receipt', qty: l.qty, lot: l.lot || b.bill_number || '', note: [b.supplier_name, b.bill_number ? `Bill ${b.bill_number}` : ''].filter(Boolean).join(' · ') });
+          toast(`Filled ${l.sku}`);
+        }));
+      } catch (err) {
+        box.innerHTML = `<p class="neg">${esc(err.message)}</p>`;
+      } finally { scanIn.value = ''; }
+    });
+  }
 }
 
 // ---------- work orders ----------
@@ -752,6 +997,7 @@ async function viewWODetail(el, id) {
       <div class="row" style="margin-top:10px">
         <button>Complete &amp; close WO</button>
         <button type="button" class="sec" id="part">Record partial output</button>
+        <button type="button" class="sec" id="voicewo">🎤 Speak Output</button>
       </div></form>` : ''}
   </div>
   <div class="card"><h2>Materials (BOM × quantity)</h2>${w.materials.length ? `<div class="tablewrap"><table><tr><th>Component</th><th class="right">Required</th><th class="right">${w.status === 'completed' ? 'Consumed' : 'Available'}</th><th>${w.status === 'completed' ? 'Post-production stock' : 'Availability'}</th></tr>
@@ -797,6 +1043,17 @@ async function viewWODetail(el, id) {
     });
     cf.onsubmit = submitRun('complete', 'Work order completed');
     $('#part', cf).onclick = submitRun('produce', 'Production recorded');
+    $('#voicewo', cf).onclick = () => openVoiceModal({
+      context: 'wo_complete',
+      woId: w.id,
+      title: `Speak Output for ${w.number}`,
+      samples: [`${w.number} completed ${rem} good 0 scrap lot ${w.number}-A`],
+      onApply: (p) => {
+        if (p.produced_qty != null) $('[name=produced_qty]', cf).value = p.produced_qty;
+        if (p.scrap_qty != null) $('[name=scrap_qty]', cf).value = p.scrap_qty;
+        if (p.lot) $('[name=lot]', cf).value = p.lot;
+      },
+    });
   }
 }
 
@@ -807,7 +1064,7 @@ async function viewQuality(el) {
   const woOpts = '<option value="">—</option>' + wos.map((w) => `<option value="${w.id}">${esc(w.number)} (${esc(w.sku)})</option>`).join('');
   el.innerHTML = `<div class="top"><h1>Quality</h1><div class="row"><button type="button" class="sec" id="exp-insp" style="font-size:12.5px">Export Inspections CSV</button><button type="button" class="sec" id="exp-ncr" style="font-size:12.5px">Export NCRs CSV</button></div></div>
   ${guideBanner('quality')}
-  ${can('quality', 'operator') ? `<div class="card"><h2>Record inspection</h2><form id="fi" class="inline">
+  ${can('quality', 'operator') ? `<div class="card"><div class="top"><h2 style="margin:0">Record inspection</h2><button type="button" class="sec" id="voiceinsp" style="font-size:12.5px">🎤 Speak Inspection</button></div><form id="fi" class="inline">
     <label>Type<select name="type"><option value="incoming">Incoming</option><option value="in_process">In-process</option><option value="final">Final</option></select></label>
     <label>Work order<select name="wo_id">${woOpts}</select></label><label>Item<select name="item_id">${itemOpts}</select></label>
     <label>Lot<input name="lot" style="width:110px;min-width:90px"></label>
@@ -847,6 +1104,21 @@ async function viewQuality(el) {
       const d = formData(e.target); d.create_ncr = !!e.target.elements.namedItem('create_ncr').checked;
       const r = await post('/inspections', d); if (r.ncr) toast(r.ncr.number + ' opened'); viewQuality(el);
     }, 'Inspection recorded');
+    $('#voiceinsp').onclick = () => openVoiceModal({
+      context: 'inspection',
+      title: 'Speak Inspection Result',
+      samples: ['Final inspection pass lot LAMP-26-01 980 lm', 'Incoming inspection fail STEEL-BAR lot STL-01 scratches open NCR'],
+      onApply: (p) => {
+        if (p.insp_type) $('[name=type]', fi).value = p.insp_type;
+        if (p.wo_id) { woSel.value = String(p.wo_id); woSel.onchange(); }
+        if (p.item_id) itemSel.value = String(p.item_id);
+        if (p.lot) lotIn.value = p.lot;
+        if (p.result) $('[name=result]', fi).value = p.result;
+        if (p.measurements) $('[name=measurements]', fi).value = p.measurements;
+        if (p.notes) $('[name=notes]', fi).value = p.notes;
+        fi.elements.namedItem('create_ncr').checked = Boolean(p.create_ncr);
+      },
+    });
   }
   $('#fn').onsubmit = act(async (e) => { await post('/ncrs', formData(e.target)); viewQuality(el); }, 'NCR opened');
   el.querySelectorAll('[data-release]').forEach((b) => (b.onclick = act(async () => { await post(`/lots/${b.dataset.release}/${encodeURIComponent(b.dataset.lot)}/release`, {}); viewQuality(el); }, 'Lot released')));
@@ -1076,7 +1348,10 @@ async function viewPurchasing(el, arg, _, pg = { q: '', status: '', page: 0 }) {
   const stOpts = ['', 'draft', 'ordered', 'partial', 'received', 'cancelled'].map((s) => `<option value="${s}" ${s === pg.status ? 'selected' : ''}>${s || 'All statuses'}</option>`).join('');
   el.innerHTML = `<h1>Purchasing</h1>
   ${guideBanner('po')}
-  ${can('planner') ? `<div class="card"><h2>New purchase order</h2><form id="fpo">
+  ${can('planner') ? `<div class="card"><div class="top"><h2 style="margin:0">New purchase order</h2><button type="button" class="sec" id="scanpo" style="font-size:12.5px">📷 Scan Supplier Bill (AI)</button></div>
+    <input type="file" id="scanpofile" accept="image/*" capture="environment" style="display:none">
+    <div id="scanpores" style="margin-bottom:8px"></div>
+    <form id="fpo">
     <div class="row">
       <label>Supplier<select name="supplier_id" required>${activeSups.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>
       <label>Expected date<input name="expected_date" type="date"></label>
@@ -1102,14 +1377,45 @@ async function viewPurchasing(el, arg, _, pg = { q: '', status: '', page: 0 }) {
   el.querySelectorAll('tr.click').forEach((r) => (r.onclick = () => (location.hash = '#/po/' + r.dataset.id)));
   const pol = $('#polines');
   if (pol) {
-    const lineHtml = () => `<div class="row" style="margin-bottom:6px">
-      <label>Item<select name="i">${activeItems.map((i) => `<option value="${i.id}">${esc(i.sku)} – ${esc(i.name)}</option>`).join('')}</select></label>
-      <label>Qty<input name="q" type="number" min="0.000001" step="any" value="1" required style="width:100px;min-width:80px"></label>
-      <label>Unit cost<input name="c" type="number" min="0" step="any" value="0" style="width:100px;min-width:80px"></label>
+    const lineHtml = (itemId = '', qty = 1, cost = 0) => `<div class="row" style="margin-bottom:6px">
+      <label>Item<select name="i">${activeItems.map((i) => `<option value="${i.id}" ${String(i.id) === String(itemId) ? 'selected' : ''}>${esc(i.sku)} – ${esc(i.name)}</option>`).join('')}</select></label>
+      <label>Qty<input name="q" type="number" min="0.000001" step="any" value="${qty}" required style="width:100px;min-width:80px"></label>
+      <label>Unit cost<input name="c" type="number" min="0" step="any" value="${cost}" style="width:100px;min-width:80px"></label>
       <button type="button" class="danger" data-rm>Remove</button></div>`;
     const wireRm = () => pol.querySelectorAll('[data-rm]').forEach((b) => (b.onclick = () => b.parentElement.remove()));
     if (activeItems.length) { pol.innerHTML = lineHtml(); wireRm(); }
     $('#addpol').onclick = () => { if (!activeItems.length) return toast('Add items first', true); pol.insertAdjacentHTML('beforeend', lineHtml()); wireRm(); };
+    const scanPoIn = $('#scanpofile');
+    $('#scanpo').onclick = () => scanPoIn.click();
+    scanPoIn.onchange = act(async () => {
+      const file = scanPoIn.files[0]; if (!file) return;
+      const box = $('#scanpores');
+      box.innerHTML = '<div class="guide"><div>Reading supplier bill photo with Gemini AI…</div></div>';
+      try {
+        const img = await compressBillImage(file);
+        const r = await post('/ai/scan-bill', img);
+        const b = r.bill || {};
+        const form = $('#fpo');
+        if (b.supplier_id) $('[name=supplier_id]', form).value = String(b.supplier_id);
+        if (b.bill_date && !$('[name=expected_date]', form).value) $('[name=expected_date]', form).value = b.bill_date;
+        const billNote = [b.bill_number ? `Bill #${b.bill_number}` : '', b.notes || ''].filter(Boolean).join(' · ');
+        if (billNote) $('[name=notes]', form).value = billNote;
+        const lines = b.lines || [];
+        if (lines.length && activeItems.length) {
+          pol.innerHTML = lines.map((l) => lineHtml(l.item_id || '', l.qty || 1, l.unit_cost || 0)).join('');
+          wireRm();
+        }
+        const unmatched = lines.filter((l) => !l.item_id);
+        box.innerHTML = `<div class="guide" style="flex-direction:column;align-items:stretch">
+          <div><b>Scanned ${esc(b.supplier_name || 'Supplier Bill')}</b>${b.bill_number ? ` (#${esc(b.bill_number)})` : ''} · ${lines.length} line(s) extracted (${esc(r.model || 'Gemini')})</div>
+          ${!b.supplier_id && b.supplier_name ? `<div class="muted" style="font-size:12px">Supplier "${esc(b.supplier_name)}" not in list yet — add below or pick an existing supplier.</div>` : ''}
+          ${unmatched.length ? `<div class="muted" style="font-size:12px">Unmatched item(s): ${unmatched.map((u) => `${esc(u.raw_name)} (${num(u.qty)} @ ₹${num(u.unit_cost)})`).join('; ')} — select closest SKU in lines below.</div>` : ''}
+        </div>`;
+        toast('Supplier bill extracted');
+      } catch (err) {
+        box.innerHTML = `<p class="neg">${esc(err.message)}</p>`;
+      } finally { scanPoIn.value = ''; }
+    });
     $('#fpo').onsubmit = act(async (e) => {
       const d = formData(e.target);
       const lines = [...pol.children].map((r) => ({ item_id: Number($('[name=i]', r).value), qty: Number($('[name=q]', r).value), unit_cost: Number($('[name=c]', r).value || 0) }));

@@ -745,6 +745,115 @@ const app = require('./server');
   await ok('POST', `/shipments/${cancelShip.id}/cancel`, A, {});
   await fails('PUT', `/shipments/${cancelShip.id}/invoice`, A, { shipping_charge: 20 }, 400);
 
+  // AI Bill Photo OCR & Multi-lingual Voice AI
+  await ok('POST', '/users', A, { name: 'QA Tester', email: 'qatest@acme.test', role: 'quality', password: 'password1' });
+  const qa = (await ok('POST', '/auth/login', null, { email: 'qatest@acme.test', password: 'password1' })).token;
+  const sampleImg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/';
+  await fails('POST', '/ai/scan-bill', A, { image_base64: sampleImg }, 503); // no GEMINI_API_KEY
+  await fails('POST', '/ai/scan-bill', qa, { image_base64: sampleImg }, 403); // Quality role blocked
+
+  // Built-in deterministic voice parser (when Gemini key unset)
+  const vStock = await ok('POST', '/ai/voice-parse', op, { transcript: 'Received 25 STEEL lot STL-VOICE', context: 'stock_movement', lang: 'en' });
+  assert.strictEqual(vStock.mode, 'built_in');
+  assert.strictEqual(vStock.parsed.intent, 'stock_movement');
+  assert.strictEqual(vStock.parsed.movement_type, 'receipt');
+  assert.strictEqual(vStock.parsed.item_id, steel);
+  assert.strictEqual(vStock.parsed.qty, 25);
+  assert.strictEqual(vStock.parsed.lot, 'STL-VOICE');
+
+  const vInsp = await ok('POST', '/ai/voice-parse', qa, { transcript: 'Final inspection fail WIDGET lot W1 scratches open NCR', context: 'inspection', lang: 'en' });
+  assert.strictEqual(vInsp.parsed.intent, 'inspection');
+  assert.strictEqual(vInsp.parsed.insp_type, 'final');
+  assert.strictEqual(vInsp.parsed.result, 'fail');
+  assert.strictEqual(vInsp.parsed.item_id, widget);
+  assert.strictEqual(vInsp.parsed.create_ncr, true);
+
+  // Mocked Gemini multimodal Bill OCR + Hindi Audio Voice Parse (with 503 auto-failover across models)
+  const fetchBeforeAi = global.fetch;
+  process.env.GEMINI_API_KEY = 'test-gemini-mm-key';
+  let ocrModelCalls = 0;
+  global.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('https://generativelanguage.googleapis.com/')) {
+      if (u.includes('/v1beta/models?key=')) {
+        return new Response(JSON.stringify({
+          models: [
+            { name: 'models/gemini-flash-latest', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes(':generateContent')) {
+        ocrModelCalls++;
+        const body = JSON.parse(opts.body);
+        const inline = body.contents?.[0]?.parts?.find((p) => p.inlineData)?.inlineData;
+        if (inline && inline.mimeType === 'image/jpeg') {
+          if (u.includes('gemini-2.5-flash') && ocrModelCalls === 1) {
+            return new Response(JSON.stringify({ error: { message: 'High demand' } }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    supplier_name: 'Metal Supply Co',
+                    bill_number: 'SUP-77',
+                    bill_date: '2026-12-11',
+                    lines: [
+                      { raw_name: 'Steel bar', matched_sku: 'STEEL', qty: 40, unit_cost: 120, lot: 'LOT-OCR-1' },
+                      { raw_name: 'Copper Busbar', matched_sku: null, qty: 10, unit_cost: 350, lot: null },
+                    ],
+                  }),
+                }],
+              },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (inline && inline.mimeType === 'audio/webm') {
+          return new Response(JSON.stringify({
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    transcript: 'वर्क ऑर्डर 1 पूरा 12 सही 1 स्क्रैप',
+                    intent: 'complete_wo',
+                    wo_number: 'WO-00001',
+                    produced_qty: 12,
+                    scrap_qty: 1,
+                    lot: 'W-HI-1',
+                    summary: 'Complete WO-00001: 12 good, 1 scrap',
+                  }),
+                }],
+              },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+      }
+    }
+    return fetchBeforeAi(url, opts);
+  };
+  try {
+    const scanRes = await ok('POST', '/ai/scan-bill', A, { image_base64: sampleImg });
+    assert.strictEqual(scanRes.mode, 'gemini');
+    assert.strictEqual(scanRes.bill.supplier_name, 'Metal Supply Co');
+    assert.strictEqual(scanRes.bill.bill_number, 'SUP-77');
+    assert.strictEqual(scanRes.bill.lines.length, 2);
+    assert.strictEqual(scanRes.bill.lines[0].item_id, steel);
+    assert.strictEqual(scanRes.bill.lines[0].sku, 'STEEL');
+    assert.strictEqual(scanRes.bill.lines[0].qty, 40);
+    assert.strictEqual(scanRes.bill.lines[1].item_id, null);
+
+    const audioVoice = await ok('POST', '/ai/voice-parse', op, { audio_base64: 'data:audio/webm;base64,GkXfo59ChoEBQveBAULygQ==', context: 'wo_complete', lang: 'hi' });
+    assert.strictEqual(audioVoice.mode, 'gemini');
+    assert.strictEqual(audioVoice.parsed.intent, 'complete_wo');
+    assert.strictEqual(audioVoice.parsed.produced_qty, 12);
+    assert.strictEqual(audioVoice.parsed.scrap_qty, 1);
+    assert.strictEqual(audioVoice.parsed.lot, 'W-HI-1');
+  } finally {
+    global.fetch = fetchBeforeAi;
+    delete process.env.GEMINI_API_KEY;
+  }
+
   console.log('ALL TESTS PASSED');
   server.close(); process.exit(0);
 })().catch((e) => { console.error('TEST FAILED:', e.stack); process.exit(1); });

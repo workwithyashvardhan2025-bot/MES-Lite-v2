@@ -363,7 +363,7 @@ app.use((req, res, next) => {
   );
   next();
 });
-app.use(express.json({ limit: '2mb' })); // CSV imports arrive as JSON text
+app.use(express.json({ limit: '8mb' })); // CSV imports & compressed bill photos/voice clips
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/health', (req, res) => {
@@ -2359,14 +2359,74 @@ async function listGeminiCandidateModels(apiKey) {
   return rankGeminiModels(data.models);
 }
 
-async function callGeminiWithModel(apiKey, model, sys, contents) {
+async function callGeminiWithModel(apiKey, model, sys, contents, { temperature = 0.2, json = false } = {}) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const generationConfig = { temperature };
+  if (json) generationConfig.responseMimeType = 'application/json';
   return fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { temperature: 0.2 } }),
-    signal: AbortSignal.timeout(15000),
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig }),
+    signal: AbortSignal.timeout(20000),
   });
+}
+
+async function invokeGemini({ sys, contents, temperature = 0.2, json = false }) {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
+  const envModel = String(process.env.GEMINI_MODEL || '').replace(/^models\//, '').trim();
+  const tried = new Set();
+  const queue = [cachedGeminiModel || envModel || 'gemini-flash-latest'];
+  let listedModels = false;
+  let lastError = null;
+
+  while (queue.length && tried.size < 6) {
+    const model = queue.shift();
+    if (!model || tried.has(model)) continue;
+    tried.add(model);
+
+    const r = await callGeminiWithModel(apiKey, model, sys, contents, { temperature, json });
+    if (r.ok) {
+      const data = await r.json();
+      const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') || '';
+      if (rawText) {
+        cachedGeminiModel = model;
+        if (!json) return { text: rawText, model };
+        const cleaned = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+        try {
+          return { data: JSON.parse(cleaned), text: rawText, model };
+        } catch {
+          lastError = new Error(`Gemini API invalid JSON (${model})`);
+          continue;
+        }
+      }
+      lastError = new Error(`Gemini API empty response (${model})`);
+      break;
+    }
+
+    const errBody = await r.json().catch(() => ({}));
+    const msg = errBody?.error?.message ? String(errBody.error.message) : '';
+    lastError = new Error(`Gemini API ${r.status} (${model})${msg ? `: ${msg.slice(0, 240)}` : ''}`);
+
+    if (r.status === 404 || r.status === 503 || r.status === 429) {
+      if (r.status === 404 && cachedGeminiModel === model) cachedGeminiModel = null;
+      const hintMatch = msg.match(/use models\/([a-z0-9._-]+)/i);
+      const hintedModel = hintMatch ? hintMatch[1].replace(/[.,;:!?]+$/, '') : '';
+      if (hintedModel && !tried.has(hintedModel)) {
+        queue.unshift(hintedModel);
+      }
+      if (!listedModels) {
+        listedModels = true;
+        const candidates = await listGeminiCandidateModels(apiKey);
+        for (const c of candidates) {
+          if (!tried.has(c) && !queue.includes(c)) queue.push(c);
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  throw lastError || new Error('Gemini API call failed');
 }
 
 async function callLlm(analytics, question, history, lang = 'en') {
@@ -2381,57 +2441,12 @@ async function callLlm(analytics, question, history, lang = 'en') {
 
   if (process.env.GEMINI_API_KEY) {
     try {
-      const apiKey = String(process.env.GEMINI_API_KEY).trim();
-      const envModel = String(process.env.GEMINI_MODEL || '').replace(/^models\//, '').trim();
       const contents = [
         ...history.slice(-6).map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: String(m.text || '') }] })),
         { role: 'user', parts: [{ text: question }] },
       ];
-      const tried = new Set();
-      const queue = [cachedGeminiModel || envModel || 'gemini-flash-latest'];
-      let listedModels = false;
-      let lastError = null;
-
-      while (queue.length && tried.size < 6) {
-        const model = queue.shift();
-        if (!model || tried.has(model)) continue;
-        tried.add(model);
-
-        const r = await callGeminiWithModel(apiKey, model, sys, contents);
-        if (r.ok) {
-          const data = await r.json();
-          const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') || '';
-          if (text) {
-            cachedGeminiModel = model;
-            return { answer: text, mode: 'gemini', model };
-          }
-          lastError = new Error(`Gemini API empty response (${model})`);
-          break;
-        }
-
-        const errBody = await r.json().catch(() => ({}));
-        const msg = errBody?.error?.message ? String(errBody.error.message) : '';
-        lastError = new Error(`Gemini API ${r.status} (${model})${msg ? `: ${msg.slice(0, 240)}` : ''}`);
-
-        if (r.status === 404) {
-          if (cachedGeminiModel === model) cachedGeminiModel = null;
-          const hintMatch = msg.match(/use models\/([a-z0-9._-]+)/i);
-          const hintedModel = hintMatch ? hintMatch[1].replace(/[.,;:!?]+$/, '') : '';
-          if (hintedModel && !tried.has(hintedModel)) {
-            queue.unshift(hintedModel);
-          }
-          if (!listedModels) {
-            listedModels = true;
-            const candidates = await listGeminiCandidateModels(apiKey);
-            for (const c of candidates) {
-              if (!tried.has(c) && !queue.includes(c)) queue.push(c);
-            }
-          }
-          continue;
-        }
-        break;
-      }
-      throw lastError || new Error('Gemini API call failed');
+      const g = await invokeGemini({ sys, contents, temperature: 0.2, json: false });
+      return { answer: g.text, mode: 'gemini', model: g.model };
     } catch (err) {
       providerErrors.push(err.message);
     }
@@ -2563,6 +2578,293 @@ app.post('/api/insights/chat', auth, ownerOnly, wrap(async (req) => {
   const history = Array.isArray(req.body.history) ? req.body.history.slice(-10) : [];
   const lang = req.body.lang || req.user.lang || 'en';
   return answerOwnerQuestion(req.user.org_id, q, history, lang);
+}));
+
+// ----- AI Bill OCR & Multi-lingual Shop-Floor Voice Entry -----
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_AUDIO_MIMES = new Set(['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/mpeg', 'audio/wav', 'audio/aac']);
+
+function matchOrgItem(items, idCandidate, skuOrName) {
+  const byId = idCandidate ? items.find((i) => i.id === Number(idCandidate)) : null;
+  if (byId) return byId;
+  const q = String(skuOrName || '').trim().toLowerCase();
+  if (!q) return null;
+  return items.find((i) => i.sku.toLowerCase() === q)
+    || items.find((i) => i.name.toLowerCase() === q)
+    || items.find((i) => q.includes(i.sku.toLowerCase()) || i.name.toLowerCase().includes(q) || q.includes(i.name.toLowerCase()))
+    || null;
+}
+
+function matchOrgSupplier(suppliers, idCandidate, nameCandidate) {
+  const byId = idCandidate ? suppliers.find((s) => s.id === Number(idCandidate)) : null;
+  if (byId) return byId;
+  const q = String(nameCandidate || '').trim().toLowerCase();
+  if (!q) return null;
+  return suppliers.find((s) => s.name.toLowerCase() === q)
+    || suppliers.find((s) => q.includes(s.name.toLowerCase()) || s.name.toLowerCase().includes(q))
+    || null;
+}
+
+function matchOrgWo(wos, idCandidate, woNumberCandidate) {
+  const byId = idCandidate ? wos.find((w) => w.id === Number(idCandidate)) : null;
+  if (byId) return byId;
+  const raw = String(woNumberCandidate || '').trim().toLowerCase();
+  if (!raw) return null;
+  const exact = wos.find((w) => w.number.toLowerCase() === raw);
+  if (exact) return exact;
+  const numDigits = raw.replace(/\D+/g, '');
+  if (numDigits) {
+    const padded = 'wo-' + numDigits.padStart(5, '0');
+    return wos.find((w) => w.number.toLowerCase() === padded) || null;
+  }
+  return null;
+}
+
+function deterministicVoiceParse(transcript, { items, wos, context }) {
+  const text = String(transcript || '').trim();
+  const q = text.toLowerCase();
+  const matchedWo = (() => {
+    const m = q.match(/\bwo[-\s#]*0*(\d+)\b/i) || q.match(/(?:work order|वर्क\s*ऑर्डर)\s*#?\s*0*(\d+)/i);
+    if (m) return matchOrgWo(wos, null, m[1]);
+    return null;
+  })();
+  const matchedItem = items.find((i) => q.includes(i.sku.toLowerCase()))
+    || items.find((i) => q.includes(i.name.toLowerCase()))
+    || null;
+  const lotMatch = text.match(/\b(?:lot|batch|लॉट)\s*[:#-]?\s*([A-Za-z0-9._-]+)/i);
+  const lot = lotMatch ? lotMatch[1] : null;
+  const nums = [...text.matchAll(/\b\d+(?:\.\d+)?\b/g)].map((m) => Number(m[0]));
+
+  if (context === 'inspection' || /\b(inspect|inspection|quality|pass|fail|ncr|निरीक्षण|पास|फेल)\b/i.test(q)) {
+    const result = /\b(fail|failed|reject|defect|फेल)\b/i.test(q) ? 'fail' : 'pass';
+    const inspType = /\b(incoming|आवक)\b/i.test(q) ? 'incoming' : /\b(final|अंतिम)\b/i.test(q) ? 'final' : 'in_process';
+    const createNcr = /\b(ncr|open ncr)\b/i.test(q) && result === 'fail';
+    const measMatch = text.match(/\b(\d+(?:\.\d+)?\s*(?:mm|cm|kg|g|lm|v|w|bar|psi))\b/i);
+    return {
+      intent: 'inspection',
+      wo_id: matchedWo ? matchedWo.id : null,
+      wo_number: matchedWo ? matchedWo.number : null,
+      item_id: matchedItem ? matchedItem.id : (matchedWo ? matchedWo.item_id : null),
+      sku: matchedItem ? matchedItem.sku : (matchedWo ? matchedWo.sku : null),
+      insp_type: inspType,
+      lot,
+      result,
+      measurements: measMatch ? measMatch[1] : null,
+      notes: text,
+      create_ncr: createNcr,
+      transcript: text,
+      summary: `${inspType} inspection ${result.toUpperCase()}${matchedItem ? ` on ${matchedItem.sku}` : ''}${lot ? ` lot ${lot}` : ''}`,
+    };
+  }
+
+  if (context === 'wo_complete' || matchedWo || /\b(complete|completed|finished|good|scrap|start|release|पूरा|स्क्रैप|शुरू)\b/i.test(q)) {
+    if (/\bstart\b/i.test(q) && !/\b(good|scrap|produc|complete)\b/i.test(q)) {
+      return {
+        intent: 'start_wo',
+        wo_id: matchedWo ? matchedWo.id : null,
+        wo_number: matchedWo ? matchedWo.number : null,
+        transcript: text,
+        summary: matchedWo ? `Start ${matchedWo.number}` : 'Start work order',
+      };
+    }
+    if (/\bcreate\b/i.test(q) && matchedItem) {
+      const qty = nums.find((n) => n > 0) || 1;
+      return {
+        intent: 'create_wo',
+        item_id: matchedItem.id,
+        sku: matchedItem.sku,
+        qty,
+        transcript: text,
+        summary: `Create work order for ${qty} ${matchedItem.sku}`,
+      };
+    }
+    const goodMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:good|ok|pcs|units?|produced|सही|अच्छे)/i);
+    const scrapMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:scrap|bad|reject|defects?|स्क्रैप|खराब)/i);
+    const producedQty = goodMatch ? Number(goodMatch[1]) : (nums.length && !matchedWo ? nums[0] : (nums.length > 1 ? nums[1] : (nums[0] || 0)));
+    const scrapQty = scrapMatch ? Number(scrapMatch[1]) : 0;
+    return {
+      intent: 'complete_wo',
+      wo_id: matchedWo ? matchedWo.id : null,
+      wo_number: matchedWo ? matchedWo.number : null,
+      item_id: matchedItem ? matchedItem.id : (matchedWo ? matchedWo.item_id : null),
+      sku: matchedItem ? matchedItem.sku : (matchedWo ? matchedWo.sku : null),
+      produced_qty: producedQty,
+      scrap_qty: scrapQty,
+      lot,
+      transcript: text,
+      summary: `Complete${matchedWo ? ` ${matchedWo.number}` : ''}: ${producedQty} good, ${scrapQty} scrap${lot ? ` · lot ${lot}` : ''}`,
+    };
+  }
+
+  if (context === 'stock_movement' || matchedItem || /\b(receive|received|issue|issued|adjust|stock|receipt|प्राप्त|जारी)\b/i.test(q)) {
+    const movType = /\b(issue|issued|take|consume|आउट)\b/i.test(q) ? 'issue'
+      : /\b(adjust|adjustment)\b/i.test(q) ? 'adjust' : 'receipt';
+    const qty = nums.find((n) => n > 0) || 1;
+    return {
+      intent: 'stock_movement',
+      movement_type: movType,
+      item_id: matchedItem ? matchedItem.id : null,
+      sku: matchedItem ? matchedItem.sku : null,
+      qty,
+      lot,
+      note: text,
+      transcript: text,
+      summary: `Stock ${movType}: ${qty}${matchedItem ? ` ${matchedItem.sku}` : ''}${lot ? ` · lot ${lot}` : ''}`,
+    };
+  }
+
+  return { intent: 'unknown', transcript: text, summary: 'Could not determine a structured shop-floor action.' };
+}
+
+app.post('/api/ai/scan-bill', auth, role('planner', 'operator'), wrap(async (req) => {
+  const aiKey = 'aiocr|' + req.user.id;
+  if (limited(aiKey, 30)) throw new HttpError(429, 'Too many AI requests. Please wait a few minutes.');
+  recordAttempt(aiKey);
+
+  if (!process.env.GEMINI_API_KEY) {
+    throw new HttpError(503, 'Gemini AI key (GEMINI_API_KEY) is not configured for bill photo scanning.');
+  }
+  const rawImg = str(req.body.image_base64, 'Bill image');
+  const m = rawImg.match(/^data:([^;]+);base64,(.*)$/s);
+  const mimeType = String(req.body.mime_type || (m && m[1]) || 'image/jpeg').trim().toLowerCase();
+  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) throw bad('Unsupported image type (use JPEG, PNG, or WebP)');
+  const base64Data = (m ? m[2] : rawImg).replace(/\s+/g, '');
+  if (base64Data.length > 7 * 1024 * 1024) throw bad('Bill image is too large (max ~5 MB)');
+
+  const o = req.user.org_id;
+  const items = db.prepare('SELECT id, sku, name, uom FROM items WHERE org_id=? AND active=1 ORDER BY sku LIMIT 200').all(o);
+  const suppliers = db.prepare('SELECT id, name, code FROM suppliers WHERE org_id=? AND active=1 ORDER BY name LIMIT 100').all(o);
+
+  const sys = [
+    'You are an OCR & procurement extraction AI for MES-Lite.',
+    'Extract supplier invoice / purchase bill details from the provided image and return STRICT JSON ONLY.',
+    'Match each line item to the closest SKU/item from KNOWN_ITEMS if one clearly matches, otherwise leave matched_item_id null.',
+    'Match supplier to KNOWN_SUPPLIERS if clearly matching, otherwise leave matched_supplier_id null.',
+    'Return JSON schema: {"supplier_name":string|null,"matched_supplier_id":number|null,"bill_number":string|null,"bill_date":"YYYY-MM-DD"|null,"notes":string|null,"lines":[{"raw_name":string,"matched_item_id":number|null,"matched_sku":string|null,"qty":number,"uom":string|null,"unit_cost":number,"lot":string|null}]}.',
+    `KNOWN_SUPPLIERS: ${JSON.stringify(suppliers)}`,
+    `KNOWN_ITEMS: ${JSON.stringify(items)}`,
+  ].join('\n');
+
+  const parts = [
+    { text: 'Read this supplier invoice / delivery challan photo and extract supplier, bill number, date, and all line items with qty, unit price/cost, and lot/batch if shown.' },
+    { inlineData: { mimeType, data: base64Data } },
+  ];
+  let g;
+  try {
+    g = await invokeGemini({ sys, contents: [{ role: 'user', parts }], temperature: 0.1, json: true });
+  } catch (err) {
+    throw new HttpError(502, `Bill scanning failed: ${err.message}`);
+  }
+
+  const raw = g.data || {};
+  const sup = matchOrgSupplier(suppliers, raw.matched_supplier_id, raw.supplier_name);
+  const rawLines = Array.isArray(raw.lines) ? raw.lines : [];
+  const lines = rawLines.map((l) => {
+    const it = matchOrgItem(items, l.matched_item_id, l.matched_sku || l.raw_name);
+    const qty = Number(l.qty);
+    const cost = Number(l.unit_cost);
+    return {
+      raw_name: String(l.raw_name || (it ? it.name : 'Unknown item')).trim(),
+      item_id: it ? it.id : null,
+      sku: it ? it.sku : null,
+      item_name: it ? it.name : null,
+      uom: it ? it.uom : (l.uom ? String(l.uom) : 'pcs'),
+      qty: Number.isFinite(qty) && qty > 0 ? qty : 1,
+      unit_cost: Number.isFinite(cost) && cost >= 0 ? cost : 0,
+      lot: l.lot ? String(l.lot).trim() : null,
+    };
+  });
+
+  audit(req, 'ai_scan_bill', null, 'scan', { supplier: sup ? sup.name : raw.supplier_name, lines: lines.length, model: g.model });
+  return {
+    ok: true,
+    mode: 'gemini',
+    model: g.model,
+    bill: {
+      supplier_id: sup ? sup.id : null,
+      supplier_name: sup ? sup.name : (raw.supplier_name ? String(raw.supplier_name).trim() : ''),
+      bill_number: raw.bill_number ? String(raw.bill_number).trim() : '',
+      bill_date: raw.bill_date && /^\d{4}-\d{2}-\d{2}$/.test(String(raw.bill_date)) ? String(raw.bill_date) : '',
+      notes: raw.notes ? String(raw.notes).trim() : '',
+      lines,
+    },
+  };
+}));
+
+app.post('/api/ai/voice-parse', auth, wrap(async (req) => {
+  const aiKey = 'aivoice|' + req.user.id;
+  if (limited(aiKey, 45)) throw new HttpError(429, 'Too many AI voice requests. Please wait a few minutes.');
+  recordAttempt(aiKey);
+
+  const transcript = String(req.body.transcript || '').trim();
+  const rawAudio = req.body.audio_base64 ? String(req.body.audio_base64) : '';
+  const audioMatch = rawAudio.match(/^data:([^;]+);base64,(.*)$/s);
+  const audioMime = String(req.body.audio_mime || (audioMatch && audioMatch[1]) || 'audio/webm').split(';')[0].trim().toLowerCase();
+  const audioData = (audioMatch ? audioMatch[2] : rawAudio).replace(/\s+/g, '');
+  if (!transcript && !audioData) throw bad('Speak a command or enter voice text');
+  if (audioData) {
+    if (!ALLOWED_AUDIO_MIMES.has(audioMime)) throw bad('Unsupported audio format');
+    if (audioData.length > 6 * 1024 * 1024) throw bad('Audio clip is too large');
+  }
+
+  const context = String(req.body.context || 'general').trim();
+  const lang = LANGS.includes(req.body.lang) ? req.body.lang : (req.user.lang || 'en');
+  const langName = INSIGHTS_LANG_NAMES[lang] || 'English';
+  const o = req.user.org_id;
+  const items = db.prepare('SELECT id, sku, name, uom, type FROM items WHERE org_id=? AND active=1 ORDER BY sku LIMIT 200').all(o);
+  const wos = db.prepare(`SELECT w.id, w.number, w.item_id, w.status, w.qty, w.lot, i.sku, i.name AS item_name
+    FROM work_orders w JOIN items i ON i.id=w.item_id WHERE w.org_id=? AND w.status IN ('planned','released','in_progress') ORDER BY w.id DESC LIMIT 60`).all(o);
+
+  if (process.env.GEMINI_API_KEY) {
+    try {
+      const sys = [
+        `You parse shop-floor spoken voice commands (spoken in ${langName} or English/mixed Hinglish) into structured JSON for MES-Lite.`,
+        `UI Context: ${context}. Optional active work order ID: ${req.body.wo_id || 'none'}.`,
+        'Return STRICT JSON ONLY matching this schema:',
+        '{"transcript":string,"intent":"complete_wo"|"start_wo"|"release_wo"|"create_wo"|"stock_movement"|"inspection"|"unknown","wo_id":number|null,"wo_number":string|null,"item_id":number|null,"sku":string|null,"produced_qty":number|null,"scrap_qty":number|null,"qty":number|null,"lot":string|null,"movement_type":"receipt"|"issue"|"adjust"|null,"insp_type":"incoming"|"in_process"|"final"|null,"result":"pass"|"fail"|null,"measurements":string|null,"notes":string|null,"create_ncr":boolean|null,"due_date":"YYYY-MM-DD"|null,"summary":string}',
+        'Match SKUs/items against KNOWN_ITEMS and WOs against OPEN_WOS whenever possible.',
+        `OPEN_WOS: ${JSON.stringify(wos)}`,
+        `KNOWN_ITEMS: ${JSON.stringify(items)}`,
+      ].join('\n');
+      const parts = audioData
+        ? [{ text: 'Transcribe this factory shop-floor audio and extract the structured intent JSON.' }, { inlineData: { mimeType: audioMime, data: audioData } }]
+        : [{ text: `Spoken transcript (${langName}): ${transcript}` }];
+      const g = await invokeGemini({ sys, contents: [{ role: 'user', parts }], temperature: 0.1, json: true });
+      const raw = g.data || {};
+      const wo = matchOrgWo(wos, raw.wo_id || req.body.wo_id, raw.wo_number);
+      const it = matchOrgItem(items, raw.item_id, raw.sku) || (wo ? items.find((x) => x.id === wo.item_id) : null);
+      const parsed = {
+        intent: ['complete_wo', 'start_wo', 'release_wo', 'create_wo', 'stock_movement', 'inspection'].includes(raw.intent) ? raw.intent : 'unknown',
+        wo_id: wo ? wo.id : null,
+        wo_number: wo ? wo.number : (raw.wo_number ? String(raw.wo_number) : null),
+        item_id: it ? it.id : null,
+        sku: it ? it.sku : (raw.sku ? String(raw.sku) : null),
+        produced_qty: raw.produced_qty != null && Number.isFinite(Number(raw.produced_qty)) ? Math.max(0, Number(raw.produced_qty)) : null,
+        scrap_qty: raw.scrap_qty != null && Number.isFinite(Number(raw.scrap_qty)) ? Math.max(0, Number(raw.scrap_qty)) : 0,
+        qty: raw.qty != null && Number.isFinite(Number(raw.qty)) && Number(raw.qty) > 0 ? Number(raw.qty) : null,
+        lot: raw.lot ? String(raw.lot).trim() : null,
+        movement_type: ['receipt', 'issue', 'adjust'].includes(raw.movement_type) ? raw.movement_type : 'receipt',
+        insp_type: ['incoming', 'in_process', 'final'].includes(raw.insp_type) ? raw.insp_type : 'in_process',
+        result: ['pass', 'fail'].includes(raw.result) ? raw.result : 'pass',
+        measurements: raw.measurements ? String(raw.measurements).trim() : null,
+        notes: raw.notes ? String(raw.notes).trim() : null,
+        create_ncr: Boolean(raw.create_ncr),
+        due_date: raw.due_date && /^\d{4}-\d{2}-\d{2}$/.test(String(raw.due_date)) ? String(raw.due_date) : null,
+        transcript: raw.transcript ? String(raw.transcript).trim() : transcript,
+        summary: raw.summary ? String(raw.summary).trim() : '',
+      };
+      return { ok: true, mode: 'gemini', model: g.model, parsed };
+    } catch (err) {
+      if (!transcript) throw new HttpError(502, `Audio transcription failed: ${err.message}`);
+      const fallback = deterministicVoiceParse(transcript, { items, wos, context });
+      return { ok: true, mode: 'built_in_fallback', warning: err.message, parsed: fallback };
+    }
+  }
+
+  if (!transcript) {
+    throw new HttpError(503, 'Gemini AI key (GEMINI_API_KEY) is required for audio transcription.');
+  }
+  return { ok: true, mode: 'built_in', parsed: deterministicVoiceParse(transcript, { items, wos, context }) };
 }));
 
 app.post('/api/insights/goals', auth, ownerOnly, wrap((req) => {
